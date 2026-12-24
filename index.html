@@ -110,7 +110,7 @@ footer{color:var(--muted);font-size:.88rem;text-align:center;margin-top:8px}
              placeholder="例如 https://www.youtube.com/watch?v=…">
       <button type="button" id="pasteBtn" class="ghost">貼上</button>
     </div>
-    <p class="hint">支援 watch、youtu.be、Shorts、Live 同 YouTube Music 連結；影片上限 2 小時。</p>
+    <p class="hint">支援 watch、youtu.be、Shorts、Live 同 YouTube Music 連結；影片上限 5 小時。超過 2 小時嘅長片檔案會好大，建議揀 M4A。</p>
 
     <div class="fmtrow">
       <span class="fmtlabel" id="fmtLabel">格式</span>
@@ -164,9 +164,9 @@ footer{color:var(--muted);font-size:.88rem;text-align:center;margin-top:8px}
     <h2>使用須知</h2>
     <ul class="notes">
       <li>呢個係單一 HTML 檔版本，冇自己嘅伺服器：轉換喺你嘅瀏覽器入面做，音訊經公開來源取得（該來源會收到影片 ID 同你嘅網絡請求），<strong>轉換期間請保持頁面開啟</strong>，唔好熄屏或切去其他 app 太耐。</li>
-      <li>長片（例如十幾分鐘）會用較多裝置記憶體同電量，MP3 轉換需時較耐；如果裝置記憶體不足，可以改揀 M4A，唔使重新編碼，快好多。</li>
+      <li>影片上限 5 小時。超過 2 小時嘅長片音訊檔可能有幾百 MB，下載同轉換需時較耐，請保持頁面開啟同接駁電源；建議揀 M4A（唔使重新編碼）。MP3 會逐段解碼同編碼，唔會一次過食晒記憶體，但仍然會用多好多時間同電量。</li>
       <li>音訊經公開嘅 Invidious／Piped 來源取得。如果某個來源暫時被擋住或連唔到，頁面會自動改試其他來源。</li>
-      <li>紀錄存喺呢部裝置嘅瀏覽器（IndexedDB），唔會上載去任何地方；清除瀏覽器網站資料會同時刪走紀錄。</li>
+      <li>紀錄存喺呢部裝置嘅瀏覽器（IndexedDB），唔會上載去任何地方；清除瀏覽器網站資料會同時刪走紀錄。超過約 64MB 嘅長檔案只會存紀錄資料、唔存完整檔案，避免塞爆瀏覽器空間，所以長片轉完要即時下載。</li>
       <li>請只轉換你有權下載同使用嘅內容。</li>
     </ul>
   </section>
@@ -492,6 +492,9 @@ var urlInput=$("urlInput"), pasteBtn=$("pasteBtn"), convertBtn=$("convertBtn"), 
 var notice=$("notice"), progressWrap=$("progressWrap"), barFill=$("barFill"), barBox=$("barBox");
 var stageText=$("stageText"), logEl=$("log");
 var format="mp3", busy=false, cancelFlag=false, currentAbort=null, resultUrl=null, resultFile=null;
+var MAX_DURATION=5*3600; /* 影片上限 5 小時 */
+var LONG_WARN_DURATION=2*3600; /* 超過 2 小時要特別提示 */
+var HISTORY_BLOB_MAX=64*1024*1024; /* 超過呢個大小嘅檔案唔存入紀錄，只存資料 */
 
 try{
   var savedFmt=localStorage.getItem("yt-audio-format");
@@ -626,24 +629,30 @@ var PIPED_APIS=[
 ];
 
 function getMetadata(id){
-  var attempts=[
-    function(){
-      return fetchWithTimeout(INVIDIOUS_META+"/api/v1/videos/"+id,{},25000).then(function(r){
-        if(!r.ok) throw new Error(httpReason(r.status));
-        return r.json();
-      }).then(function(d){
-        if(d.error) throw new Error("來源回報錯誤");
-        return {title:d.title||"",duration:Number(d.lengthSeconds)||0,live:!!d.liveNow,
-                sizes:sizeMap(d.adaptiveFormats),itags:itagSet(d),
-                source:"Invidious"};
-      });
-    },
-    function(){
-      return pipedStreams(PIPED_APIS[0],id).then(function(d){
+  function invidious(){
+    return fetchWithTimeout(INVIDIOUS_META+"/api/v1/videos/"+id,{},25000).then(function(r){
+      if(!r.ok) throw new Error(httpReason(r.status));
+      return r.json();
+    }).then(function(d){
+      if(d.error) throw new Error("來源回報錯誤");
+      return {title:d.title||"",duration:Number(d.lengthSeconds)||0,live:!!d.liveNow,
+              sizes:sizeMap(d.adaptiveFormats),itags:itagSet(d),
+              source:"Invidious"};
+    });
+  }
+  function pipedMeta(base){
+    return function(){
+      return pipedStreams(base,id).then(function(d){
         return {title:d.title||"",duration:Number(d.duration)||0,live:!!d.livestream,
-                sizes:{},itags:null,source:"Piped",piped:d,pipedBase:PIPED_APIS[0]};
+                sizes:{},itags:null,source:"Piped",piped:d,pipedBase:base};
       });
-    },
+    };
+  }
+  var attempts=[
+    invidious,
+    pipedMeta(PIPED_APIS[0]),
+    invidious, /* 瞬時連接失敗好常見，重試一次先好跌去冇時長嘅後備 */
+    pipedMeta(PIPED_APIS[1]),
     function(){
       return fetchWithTimeout("https://www.youtube.com/oembed?url="+
         encodeURIComponent("https://www.youtube.com/watch?v="+id)+"&format=json",{},20000)
@@ -701,8 +710,10 @@ function pipedStreams(base,id){
   });
 }
 
-/* 下載串流：有預期大小就用 Range 分段（每段 8MB，失敗自動重試該段），
-   冇就一次過串流下載。任何一段 30 秒冇數據就當逾時，交俾下一個來源。 */
+/* 下載串流：Range 分段下載到 Blob（每段失敗自動重試該段），
+   唔將成個檔案讀入 JS 記憶體做 ArrayBuffer，5 小時長片都唔會因為
+   同時保留多份完整檔案而爆 RAM。Blob 由瀏覽器管理，可以落磁碟。 */
+function delay(ms){ return new Promise(function(r){ setTimeout(r,ms); }); }
 function fetchChunk(url,start,end){
   var ctrl=new AbortController();
   currentAbort=ctrl;
@@ -715,11 +726,18 @@ function fetchChunk(url,start,end){
     return resp;
   },function(err){ clearTimeout(timer); throw err; });
 }
-function readBody(resp,onChunk){
+function readBodyToBlob(resp,onChunk){
   if(!resp.body||!resp.body.getReader){
-    return resp.arrayBuffer().then(function(buf){ if(onChunk)onChunk(buf.byteLength); return buf; });
+    var timer=setTimeout(function(){
+      if(resp._abortCtrl){ try{resp._abortCtrl.abort();}catch(e){} }
+    },180000);
+    return resp.blob().then(function(b){
+      clearTimeout(timer);
+      if(onChunk) onChunk(b.size);
+      return b;
+    },function(err){ clearTimeout(timer); throw err; });
   }
-  var reader=resp.body.getReader(), chunks=[], received=0, stalled=false;
+  var reader=resp.body.getReader(), parts=[], chunks=[], buffered=0, stalled=false;
   var stallTimer=null;
   function armStall(){
     clearTimeout(stallTimer);
@@ -736,99 +754,123 @@ function readBody(resp,onChunk){
       if(res.done){
         clearTimeout(stallTimer);
         if(stalled) throw new Error("連接逾時，下載中斷");
-        var buf=new Uint8Array(received), off=0;
-        chunks.forEach(function(c){ buf.set(c,off); off+=c.length; });
-        return buf.buffer;
+        if(chunks.length) parts.push(new Blob(chunks));
+        return new Blob(parts);
       }
       armStall();
-      chunks.push(res.value); received+=res.value.length;
+      chunks.push(res.value); buffered+=res.value.length;
+      if(buffered>=1048576){ /* 每 1MB 封入 Blob，釋放 JS 陣列 */
+        parts.push(new Blob(chunks)); chunks=[]; buffered=0;
+      }
       if(onChunk) onChunk(res.value.length);
       return pump();
+    },function(err){
+      clearTimeout(stallTimer);
+      if(stalled) throw new Error("連接逾時，下載中斷");
+      throw err;
     });
   }
   return pump();
 }
-function downloadStream(url,expectedSize,label,onProgress){
-  var CHUNK=8*1024*1024;
-  function fail(err){
-    if(cancelFlag) throw new Error("已取消");
-    if(err&&err.message&&/HTTP|來源|搵唔到|下架|唔完整|太細|逾時/.test(err.message)) throw err;
-    throw new Error(netReason(err));
-  }
+async function downloadStream(url,expectedSize,onProgress,maxBytes){
+  var CHUNK=2*1024*1024, total=expectedSize||0, parts=[], received=0;
   function checkResp(resp){
     if(!resp.ok&&resp.status!==206) throw new Error(httpReason(resp.status));
     var ct=(resp.headers.get("content-type")||"").toLowerCase();
     if(ct.indexOf("text/html")===0) throw new Error("來源回傳咗網頁而唔係音訊，可能被擋住或要驗證");
   }
-  if(!expectedSize||expectedSize<=CHUNK){
-    return fetchChunk(url,null,null).then(function(resp){
-      checkResp(resp);
-      var total=Number(resp.headers.get("content-length"))||expectedSize||0, got=0;
-      return readBody(resp,function(n){ got+=n; if(total)onProgress(Math.min(1,got/total)); })
-      .then(function(buf){
-        if(total&&buf.byteLength<total*0.98) throw new Error("下載唔完整，請再試");
-        onProgress(1);
-        return buf;
-      });
-    }).catch(fail);
-  }
-  /* Range 分段 */
-  var parts=[], received=0, total=expectedSize;
-  function getRange(start,retries){
-    var end=Math.min(total-1,start+CHUNK-1);
-    return fetchChunk(url,start,end).then(function(resp){
-      checkResp(resp);
-      if(resp.status===200){ /* 來源唔理 Range，一次過俾晒 */
-        received=0;
-        return readBody(resp,function(n){ received+=n; onProgress(Math.min(1,received/total)); })
-        .then(function(buf){ parts=[buf]; received=buf.byteLength; return true; });
+  while(!total||received<total){
+    if(cancelFlag) throw new Error("已取消");
+    var start=received;
+    var end=total?Math.min(total-1,start+CHUNK-1):start+CHUNK-1;
+    var done=false, lastErr=null;
+    for(var attempt=0;attempt<7&&!done;attempt++){
+      try{
+        var resp=await fetchChunk(url,start,end);
+        if(resp.status===416){
+          if(total&&start>=total){ done=true; break; }
+          throw new Error("下載唔完整，請再試");
+        }
+        checkResp(resp);
+        if(resp.status===200){ /* 來源唔理 Range，一次過俾晒成個檔案 */
+          var fullTotal=Number(resp.headers.get("content-length"))||total, got=0;
+          var full=await readBodyToBlob(resp,function(n){
+            got+=n;
+            if(fullTotal) onProgress(Math.min(1,got/fullTotal));
+          });
+          if(maxBytes&&fullTotal>maxBytes){
+            var tooBig=new Error("音訊檔約 "+fmtSize(fullTotal)+"，可能超過 5 小時上限，已停止下載。");
+            tooBig.fatal=true; throw tooBig;
+          }
+          if(fullTotal&&full.size<fullTotal*0.98) throw new Error("下載唔完整，請再試");
+          parts=[full]; received=full.size; total=received; done=true; break;
+        }
+        var cr=resp.headers.get("content-range")||"";
+        var m=cr.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
+        var rangeStart=m?Number(m[1]):start, rangeEnd=m?Number(m[2]):end;
+        if(rangeStart!==start) throw new Error("來源回傳嘅分段位置唔正確");
+        if(m&&m[3]!=="*") total=Number(m[3]);
+        if(total>4*1024*1024*1024) throw new Error("檔案異常地大（超過 4 GB），已停止下載");
+        if(maxBytes&&total>maxBytes){
+          var tooBig2=new Error("音訊檔約 "+fmtSize(total)+"，可能超過 5 小時上限，已停止下載。");
+          tooBig2.fatal=true; throw tooBig2;
+        }
+        var expectedChunk=rangeEnd-rangeStart+1, chunkGot=0;
+        var chunk=await readBodyToBlob(resp,function(n){
+          chunkGot+=n;
+          onProgress(Math.min(1,(start+chunkGot)/(total||(start+expectedChunk))));
+        });
+        if(chunk.size>expectedChunk) chunk=chunk.slice(0,expectedChunk);
+        if(chunk.size===0) throw new Error("下載唔完整，請再試");
+        parts.push(chunk); received=start+chunk.size;
+        if(!total&&chunk.size<expectedChunk) total=received; /* 讀到尾 */
+        done=true;
+      }catch(err){
+        if(cancelFlag) throw new Error("已取消");
+        lastErr=err;
+        var msg=(err&&err.message)||"";
+        if(err&&err.fatal) throw err;
+        if(/HTTP 4/.test(msg)&&!/HTTP (408|429)/.test(msg)) break;
+        if(attempt<6){
+          if(attempt===0) addLog("下載分段中斷，自動重試（由 "+fmtSize(start)+" 起）…",true);
+          await delay(Math.min(800*(attempt+1),5000));
+        }
       }
-      var cr=resp.headers.get("content-range")||"";
-      var m=cr.match(/\/(\d+)\s*$/);
-      if(m) total=Number(m[1]);
-      var chunkGot=0;
-      return readBody(resp,function(n){ chunkGot+=n; onProgress(Math.min(1,(start+chunkGot)/total)); })
-      .then(function(buf){
-        if(buf.byteLength===0) throw new Error("下載唔完整，請再試");
-        parts.push(buf); received+=buf.byteLength;
-        return start+buf.byteLength>=total;
-      });
-    }).then(function(done){
-      if(done) return;
-      return getRange(received,0);
-    }).catch(function(err){
-      if(cancelFlag) throw new Error("已取消");
-      if(retries<2&&!/HTTP 4/.test(err.message||"")){
-        return getRange(received,retries+1);
-      }
-      throw err;
-    });
+    }
+    if(!done){
+      if(lastErr&&lastErr.message&&/HTTP|來源|搵唔到|下架|唔完整|太細|逾時|異常/.test(lastErr.message)) throw lastErr;
+      throw new Error(netReason(lastErr));
+    }
   }
-  return getRange(0,0).then(function(){
-    var buf=new Uint8Array(received), off=0;
-    parts.forEach(function(part){ buf.set(new Uint8Array(part),off); off+=part.byteLength; });
-    if(total&&received<total*0.98) throw new Error("下載唔完整，請再試");
-    onProgress(1);
-    return buf.buffer;
-  }).catch(fail);
+  if(total&&received<total*0.999) throw new Error("下載唔完整，請再試");
+  onProgress(1);
+  return new Blob(parts);
 }
-function checkMagic(buf,kind){
-  var b=new Uint8Array(buf.slice(0,16));
-  if(buf.byteLength<8192) throw new Error("下載到嘅檔案太細（"+fmtSize(buf.byteLength)+"），唔似完整音訊");
-  var isMp4=b[4]===0x66&&b[5]===0x74&&b[6]===0x79&&b[7]===0x70; /* ftyp */
-  var isWebm=b[0]===0x1a&&b[1]===0x45&&b[2]===0xdf&&b[3]===0xa3;
-  if(kind==="webm"&&!isWebm) throw new Error("下載內容唔係預期嘅 WebM 音訊");
-  if(kind!=="webm"&&!isMp4) throw new Error("下載內容唔係預期嘅 MP4/M4A 音訊");
+function checkMagicBlob(blob,kind){
+  if(blob.size<8192) return Promise.reject(new Error("下載到嘅檔案太細（"+fmtSize(blob.size)+"），唔似完整音訊"));
+  return blob.slice(0,16).arrayBuffer().then(function(buf){
+    var b=new Uint8Array(buf);
+    var isMp4=b[4]===0x66&&b[5]===0x74&&b[6]===0x79&&b[7]===0x70; /* ftyp */
+    var isWebm=b[0]===0x1a&&b[1]===0x45&&b[2]===0xdf&&b[3]===0xa3;
+    if(kind==="webm"&&!isWebm) throw new Error("下載內容唔係預期嘅 WebM 音訊");
+    if(kind!=="webm"&&!isMp4) throw new Error("下載內容唔係預期嘅 MP4/M4A 音訊");
+  });
 }
+
 
 function buildAttempts(id,meta){
   var attempts=[];
   function hasItag(itag){ return !meta.itags||meta.itags[String(itag)]; }
+  /* 時長未知時（後備 metadata 冇時長），純音訊超過約 420MB 好可能長過 5 小時，
+     提早截停，唔好下載成條先知超限 */
+  function maxBytesFor(kind){
+    return (!meta.duration&&kind!=="mp4video")?420*1024*1024:0;
+  }
   function companion(idx,itag,kind){
     if(!hasItag(itag)) return;
     attempts.push({label:"Invidious 來源 "+(idx+1),kind:kind,run:function(onProgress){
       return downloadStream(COMPANIONS[idx]+"/companion/latest_version?id="+id+"&itag="+itag+"&local=true",
-        meta.sizes[String(itag)]||0,"companion",onProgress);
+        meta.sizes[String(itag)]||0,onProgress,maxBytesFor(kind));
     }});
   }
   function piped(base,kind){
@@ -852,7 +894,7 @@ function buildAttempts(id,meta){
             url=d.proxyUrl+u.pathname+u.search+"&host="+u.hostname;
           }
         }catch(e){}
-        return downloadStream(url,Number(stream.contentLength)>0?Number(stream.contentLength):0,"piped",onProgress);
+        return downloadStream(url,Number(stream.contentLength)>0?Number(stream.contentLength):0,onProgress,maxBytesFor(kind));
       });
     }});
   }
@@ -860,7 +902,7 @@ function buildAttempts(id,meta){
     if(!hasItag(itag)) return;
     attempts.push({label:"Invidious 主站",kind:kind,run:function(onProgress){
       return downloadStream(INVIDIOUS_META+"/latest_version?id="+id+"&itag="+itag+"&local=true",
-        meta.sizes[String(itag)]||0,"main",onProgress);
+        meta.sizes[String(itag)]||0,onProgress,maxBytesFor(kind));
     }});
   }
   /* 先直連 companion 三個節點輪換，之後 Piped，最後先試主站同其他格式 */
@@ -882,439 +924,718 @@ function buildAttempts(id,meta){
   return attempts;
 }
 
-/* ---------- MP4 抽 AAC 音軌（做真正 M4A） ---------- */
-function extractM4a(arrayBuffer){
-  var bytes=new Uint8Array(arrayBuffer), view=new DataView(arrayBuffer);
-  function u32(o){return view.getUint32(o);}
-  function typeAt(o){return String.fromCharCode(bytes[o],bytes[o+1],bytes[o+2],bytes[o+3]);}
-  function boxes(start,end){
-    var out=[],o=start;
-    while(o+8<=end){
-      var size=u32(o),type=typeAt(o+4),header=8;
-      if(size===1){ size=Number(view.getBigUint64(o+8)); header=16; }
-      else if(size===0){ size=end-o; }
-      if(size<header||o+size>end+8) break;
-      out.push({type:type,start:o,size:size,header:header,end:o+size});
-      o+=size;
-    }
-    return out;
+/* ---------- MP4 結構解析（只讀 moov／moof 等細部分，唔讀成個檔案） ----------
+   M4A 輸出用 Blob.slice 引用原檔案嘅音訊數據，唔複製成份檔案；
+   MP3 就逐段（約 2 分鐘）解碼同編碼，唔會一次過將成條片解成 PCM。 */
+function u32At(bytes,o){
+  return ((bytes[o]<<24)|(bytes[o+1]<<16)|(bytes[o+2]<<8)|bytes[o+3])>>>0;
+}
+function i32At(bytes,o){ return u32At(bytes,o)|0; }
+function u64At(bytes,o){
+  return Number(new DataView(bytes.buffer,bytes.byteOffset+o,8).getBigUint64(0));
+}
+function typeAtBytes(bytes,o){
+  return String.fromCharCode(bytes[o],bytes[o+1],bytes[o+2],bytes[o+3]);
+}
+function parseBoxes(bytes,start,end){
+  var out=[],o=start;
+  while(o+8<=end){
+    var size=u32At(bytes,o),type=typeAtBytes(bytes,o+4),header=8;
+    if(size===1){ if(o+16>end) break; size=u64At(bytes,o+8); header=16; }
+    else if(size===0){ size=end-o; }
+    if(size<header||o+size>end) break;
+    out.push({type:type,start:o,size:size,header:header,end:o+size});
+    o+=size;
   }
-  function find(list,type){ for(var i=0;i<list.length;i++) if(list[i].type===type) return list[i]; return null; }
-  function children(box){ return boxes(box.start+box.header,box.end); }
-  var top=boxes(0,bytes.length), moov=find(top,"moov");
-  if(!moov) throw new Error("MP4 入面搵唔到 moov");
-  var mvhd=find(children(moov),"mvhd");
-  var audioTrak=null, info=null;
-  children(moov).filter(function(b){return b.type==="trak";}).forEach(function(trak){
-    var mdia=find(children(trak),"mdia"); if(!mdia) return;
-    var hdlr=find(children(mdia),"hdlr"); if(!hdlr) return;
-    if(typeAt(hdlr.start+hdlr.header+8)!=="soun") return;
-    var minf=find(children(mdia),"minf");
-    var stbl=minf?find(children(minf),"stbl"):null;
-    if(!stbl) return;
-    audioTrak=trak;
-    info={mdia:mdia,minf:minf,stbl:stbl,
-      mdhd:find(children(mdia),"mdhd"),
-      tkhd:find(children(trak),"tkhd"),
-      stsd:find(children(stbl),"stsd"),
-      stts:find(children(stbl),"stts"),
-      stsc:find(children(stbl),"stsc"),
-      stsz:find(children(stbl),"stsz"),
-      stco:find(children(stbl),"stco")||find(children(stbl),"co64")};
-  });
-  if(!audioTrak||!info.stsd||!info.stsz||!info.stco||!info.stsc) throw new Error("MP4 入面搵唔到 AAC 音軌資料");
-  /* stsd 要係 mp4a */
-  var stsdData=info.stsd.start+info.stsd.header;
-  if(typeAt(stsdData+12)!=="mp4a") throw new Error("音軌唔係 AAC（mp4a），抽唔到 M4A");
-  /* 樣本大小 */
-  var szOff=info.stsz.start+info.stsz.header+4;
-  var sampleSize=u32(szOff), count=u32(szOff+4), sizes=[];
-  for(var i=0;i<count;i++) sizes.push(sampleSize||u32(szOff+8+i*4));
-  /* chunk offsets */
-  var coOff=info.stco.start+info.stco.header+4;
-  var chunkCount=u32(coOff), chunkOffsets=[], is64=info.stco.type==="co64";
-  for(var c=0;c<chunkCount;c++) chunkOffsets.push(is64?Number(view.getBigUint64(coOff+4+c*8)):u32(coOff+4+c*4));
-  /* stsc */
-  var scOff=info.stsc.start+info.stsc.header+4, scCount=u32(scOff), stsc=[];
-  for(var s=0;s<scCount;s++) stsc.push({first:u32(scOff+4+s*12),per:u32(scOff+8+s*12)});
-  function samplesPerChunk(chunkIdx){ /* 1-based */
-    var per=stsc[0]?stsc[0].per:1;
-    stsc.forEach(function(e){ if(chunkIdx>=e.first) per=e.per; });
-    return per;
-  }
-  var sampleOffsets=[], idx=0;
-  for(var ch=0;ch<chunkCount&&idx<count;ch++){
-    var off=chunkOffsets[ch], per=samplesPerChunk(ch+1);
-    for(var k=0;k<per&&idx<count;k++){ sampleOffsets.push(off); off+=sizes[idx]; idx++; }
-  }
-  if(sampleOffsets.length!==count) throw new Error("音軌樣本表唔完整");
-  var totalData=sizes.reduce(function(a,b){return a+b;},0);
-
-  function rawBox(box){ return bytes.slice(box.start,box.end); }
-  function makeBox(type,payload){
-    var out=new Uint8Array(8+payload.length), v=new DataView(out.buffer);
-    v.setUint32(0,out.length);
-    for(var i=0;i<4;i++) out[4+i]=type.charCodeAt(i);
-    out.set(payload,8);
-    return out;
-  }
-  function concat(parts){
-    var len=parts.reduce(function(a,p){return a+p.length;},0), out=new Uint8Array(len), o=0;
-    parts.forEach(function(p){ out.set(p,o); o+=p.length; });
-    return out;
-  }
-  function fullBoxPayload(versionFlags,body){
-    var head=new Uint8Array(4); new DataView(head.buffer).setUint32(0,versionFlags);
-    return concat([head,body]);
-  }
-  /* mvhd / tkhd / mdhd：沿用原值，但 tkhd 闊高清零 */
-  var mvhdBox=mvhd?rawBox(mvhd):null;
-  var tkhdBox=info.tkhd?rawBox(info.tkhd):null;
-  if(tkhdBox){ tkhdBox=new Uint8Array(tkhdBox); var tv=new DataView(tkhdBox.buffer);
-    tv.setUint32(tkhdBox.length-8,0); tv.setUint32(tkhdBox.length-4,0); }
-  var mdhdBox=info.mdhd?rawBox(info.mdhd):null;
-  var hdlrPayload=(function(){
-    var body=new Uint8Array(4+4+12+13);
-    var v=new DataView(body.buffer);
-    v.setUint32(4,0x736f756e); /* soun */
-    var name="SoundHandler\0";
-    for(var i=0;i<name.length;i++) body[24+i]=name.charCodeAt(i);
-    return fullBoxPayload(0,body);
-  })();
-  var smhdBox=makeBox("smhd",fullBoxPayload(0,new Uint8Array(4)));
-  var drefBox=makeBox("dinf",makeBox("dref",fullBoxPayload(0,concat([
-    (function(){ var n=new Uint8Array(4); new DataView(n.buffer).setUint32(0,1); return n; })(),
-    makeBox("url ",fullBoxPayload(1,new Uint8Array(0)))
-  ]))));
-  var sttsBox=info.stts?rawBox(info.stts):makeBox("stts",fullBoxPayload(0,(function(){
-    var b=new Uint8Array(12),v=new DataView(b.buffer);
-    v.setUint32(0,1); v.setUint32(4,count); v.setUint32(8,1024); return b; })()));
-  var stscBox=makeBox("stsc",fullBoxPayload(0,(function(){
-    var b=new Uint8Array(16),v=new DataView(b.buffer);
-    v.setUint32(0,1); v.setUint32(4,1); v.setUint32(8,count); v.setUint32(12,1); return b; })()));
-  var stszBox=makeBox("stsz",fullBoxPayload(0,(function(){
-    var b=new Uint8Array(8+count*4),v=new DataView(b.buffer);
-    v.setUint32(0,0); v.setUint32(4,count);
-    sizes.forEach(function(sz,i){ v.setUint32(8+i*4,sz); });
-    return b; })()));
-  function stcoBox(dataOffset){
-    return makeBox("stco",fullBoxPayload(0,(function(){
-      var b=new Uint8Array(8),v=new DataView(b.buffer);
-      v.setUint32(0,1); v.setUint32(4,dataOffset); return b; })()));
-  }
-  var ftyp=makeBox("ftyp",(function(){
-    var brands=["M4A ","M4A ","mp42","isom"], b=new Uint8Array(4+4+brands.length*4);
-    brands.forEach(function(br,i){ for(var j=0;j<4;j++) b[i*4+j]=br.charCodeAt(j); });
-    new DataView(b.buffer).setUint32(4,0);
-    return b;
-  })());
-  function buildMoov(dataOffset){
-    var stbl=makeBox("stbl",concat([rawBox(info.stsd),sttsBox,stscBox,stszBox,stcoBox(dataOffset)]));
-    var minf=makeBox("minf",concat([smhdBox,drefBox,stbl]));
-    var mdiaParts=[]; if(mdhdBox)mdiaParts.push(mdhdBox);
-    mdiaParts.push(makeBox("hdlr",hdlrPayload)); mdiaParts.push(minf);
-    var mdia=makeBox("mdia",concat(mdiaParts));
-    var trakParts=[]; if(tkhdBox)trakParts.push(tkhdBox); trakParts.push(mdia);
-    var trak=makeBox("trak",concat(trakParts));
-    var moovParts=[]; if(mvhdBox)moovParts.push(mvhdBox); moovParts.push(trak);
-    return makeBox("moov",concat(moovParts));
-  }
-  var moovLen=buildMoov(0).length;
-  var moovBox=buildMoov(ftyp.length+moovLen+8);
-  var mdatHead=new Uint8Array(8), mhv=new DataView(mdatHead.buffer);
-  mhv.setUint32(0,8+totalData);
-  "mdat".split("").forEach(function(ch,i){ mdatHead[4+i]=ch.charCodeAt(0); });
-  var out=new Uint8Array(ftyp.length+moovBox.length+8+totalData), o=0;
-  out.set(ftyp,o); o+=ftyp.length;
-  out.set(moovBox,o); o+=moovBox.length;
-  out.set(mdatHead,o); o+=8;
-  sampleOffsets.forEach(function(off,i){
-    out.set(bytes.subarray(off,off+sizes[i]),o); o+=sizes[i];
-  });
-  return out.buffer;
+  return out;
+}
+function findBox(list,type){
+  for(var i=0;i<list.length;i++) if(list[i].type===type) return list[i];
+  return null;
+}
+function childBoxes(bytes,box){ return parseBoxes(bytes,box.start+box.header,box.end); }
+function parseTimescaleDuration(bytes,box){
+  if(!box) return {timescale:0,duration:0};
+  var p=box.start+box.header;
+  if(bytes[p]===1) return {timescale:u32At(bytes,p+20),duration:u64At(bytes,p+24)};
+  return {timescale:u32At(bytes,p+12),duration:u32At(bytes,p+16)};
+}
+function patchTimescaleDuration(bytes,box,ticks){
+  if(!box) return;
+  var p=box.start+box.header, view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  if(bytes[p]===1) view.setBigUint64(p+24,BigInt(Math.round(ticks)));
+  else view.setUint32(p+16,Math.round(ticks)>>>0);
+}
+function parseTkhd(bytes,box){
+  if(!box) return {trackId:0,duration:0};
+  var p=box.start+box.header;
+  if(bytes[p]===1) return {trackId:u32At(bytes,p+20),duration:u64At(bytes,p+28)};
+  return {trackId:u32At(bytes,p+12),duration:u32At(bytes,p+20)};
+}
+function patchTkhdDuration(bytes,box,ticks){
+  if(!box) return;
+  var p=box.start+box.header, view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  if(bytes[p]===1) view.setBigUint64(p+28,BigInt(Math.round(ticks)));
+  else view.setUint32(p+20,Math.round(ticks)>>>0);
 }
 
-
-/* ---------- fMP4 去碎片化（companion 俾嘅係 fragmented MP4，
-   轉返做普通 M4A，兼容多啲播放器） ---------- */
-function defragmentM4a(arrayBuffer){
-  var bytes=new Uint8Array(arrayBuffer), view=new DataView(arrayBuffer);
-  function u32(o){return view.getUint32(o);}
-  function typeAt(o){return String.fromCharCode(bytes[o],bytes[o+1],bytes[o+2],bytes[o+3]);}
-  function boxes(start,end){
-    var out=[],o=start;
-    while(o+8<=end){
-      var size=u32(o),type=typeAt(o+4),header=8;
-      if(size===1){ size=Number(view.getBigUint64(o+8)); header=16; }
-      else if(size===0){ size=end-o; }
-      if(size<header||o+size>end) break;
-      out.push({type:type,start:o,size:size,header:header,end:o+size});
-      o+=size;
+async function scanTopBoxes(blob){
+  var boxes=[],offset=0,cacheStart=-1,cache=null;
+  async function readHead(off){
+    if(cache&&off>=cacheStart&&off+16<=cacheStart+cache.length){
+      return cache.subarray(off-cacheStart,off-cacheStart+16);
     }
-    return out;
+    var buf=await blob.slice(off,Math.min(blob.size,off+32768)).arrayBuffer();
+    cache=new Uint8Array(buf); cacheStart=off;
+    return cache.subarray(0,Math.min(16,cache.length));
   }
-  function find(list,type){ for(var i=0;i<list.length;i++) if(list[i].type===type) return list[i]; return null; }
-  function children(box){ return boxes(box.start+box.header,box.end); }
-  var top=boxes(0,bytes.length);
-  if(!find(top,"moof")) return null; /* 已經係普通 MP4 */
-  var moov=find(top,"moov");
-  if(!moov) return null;
-  var mvhd=find(children(moov),"mvhd");
-  var trex=null, mvex=find(children(moov),"mvex");
-  if(mvex) trex=find(children(mvex),"trex");
-  var defDur=0, defSize=0;
+  while(offset+8<=blob.size){
+    if(cancelFlag) throw new Error("已取消");
+    var head=await readHead(offset);
+    var size=u32At(head,0),type=typeAtBytes(head,4),header=8;
+    if(size===1){ size=u64At(head,8); header=16; }
+    else if(size===0){ size=blob.size-offset; }
+    if(size<header||offset+size>blob.size){
+      throw new Error("MP4 檔案結構唔完整，可能下載唔完整");
+    }
+    boxes.push({type:type,start:offset,size:size,header:header,end:offset+size});
+    offset+=size;
+  }
+  return boxes;
+}
+
+/* needSamplesMode: true=要樣本表；false=唔使；"regularOnly"=普通 MP4 先要 */
+async function parseMp4(blob,needSamplesMode,onProgress){
+  var top=await scanTopBoxes(blob);
+  var ftyp=findBox(top,"ftyp"), moov=findBox(top,"moov");
+  if(!moov) throw new Error("MP4 入面搵唔到 moov，檔案可能唔完整");
+  var moovBytes=new Uint8Array(await blob.slice(moov.start,moov.end).arrayBuffer());
+  var moovChildren=parseBoxes(moovBytes,moov.header,moovBytes.length);
+  var mvhd=findBox(moovChildren,"mvhd");
+  var mvhdInfo=parseTimescaleDuration(moovBytes,mvhd);
+  var mvex=findBox(moovChildren,"mvex");
+  var trex=mvex?findBox(childBoxes(moovBytes,mvex),"trex"):null;
+  var mehd=mvex?findBox(childBoxes(moovBytes,mvex),"mehd"):null;
+  var defDur=0,defSize=0;
   if(trex){
     var tOff=trex.start+trex.header+4; /* version/flags + trackID */
-    defDur=u32(tOff+8); defSize=u32(tOff+12);
+    defDur=u32At(moovBytes,tOff+8); defSize=u32At(moovBytes,tOff+12);
   }
-  var info=null;
-  children(moov).filter(function(b){return b.type==="trak";}).forEach(function(trak){
-    var mdia=find(children(trak),"mdia"); if(!mdia) return;
-    var hdlr=find(children(mdia),"hdlr"); if(!hdlr) return;
-    if(typeAt(hdlr.start+hdlr.header+8)!=="soun") return;
-    var minf=find(children(mdia),"minf");
-    var stbl=minf?find(children(minf),"stbl"):null;
+  var audio=null,hasVideo=false;
+  moovChildren.filter(function(b){return b.type==="trak";}).forEach(function(trak){
+    var mdia=findBox(childBoxes(moovBytes,trak),"mdia"); if(!mdia) return;
+    var hdlr=findBox(childBoxes(moovBytes,mdia),"hdlr"); if(!hdlr) return;
+    var handler=typeAtBytes(moovBytes,hdlr.start+hdlr.header+8);
+    if(handler==="vide") hasVideo=true;
+    if(handler!=="soun") return;
+    var minf=findBox(childBoxes(moovBytes,mdia),"minf");
+    var stbl=minf?findBox(childBoxes(moovBytes,minf),"stbl"):null;
     if(!stbl) return;
-    info={tkhd:find(children(trak),"tkhd"),mdhd:find(children(mdia),"mdhd"),
-          stsd:find(children(stbl),"stsd")};
+    var mdhd=findBox(childBoxes(moovBytes,mdia),"mdhd");
+    var mdhdInfo=parseTimescaleDuration(moovBytes,mdhd);
+    var tkhd=findBox(childBoxes(moovBytes,trak),"tkhd");
+    audio={
+      tkhd:tkhd,mdhd:mdhd,stbl:stbl,
+      stsd:findBox(childBoxes(moovBytes,stbl),"stsd"),
+      trackId:parseTkhd(moovBytes,tkhd).trackId,
+      timescale:mdhdInfo.timescale||44100,
+      mdhdDuration:mdhdInfo.duration
+    };
   });
-  if(!info||!info.stsd) return null;
-  if(typeAt(info.stsd.start+info.stsd.header+12)!=="mp4a") return null;
-
-  var sizes=[], durations=[], offsets=[];
-  top.forEach(function(box,idx){
-    if(box.type!=="moof") return;
-    var traf=find(children(box),"traf"); if(!traf) return;
-    var tfhd=find(children(traf),"tfhd"), trun=find(children(traf),"trun");
-    if(!tfhd||!trun) return;
-    var fOff=tfhd.start+tfhd.header;
-    var tfFlags=u32(fOff)&0xffffff;
-    var p=fOff+4+4; /* version/flags + trackID */
-    var baseOffset=null, dDur=defDur, dSize=defSize;
-    if(tfFlags&0x000001){ baseOffset=Number(view.getBigUint64(p)); p+=8; }
-    if(tfFlags&0x000002){ p+=4; }
-    if(tfFlags&0x000008){ dDur=u32(p); p+=4; }
-    if(tfFlags&0x000010){ dSize=u32(p); p+=4; }
-    if(tfFlags&0x000020){ p+=4; }
-    var rOff=trun.start+trun.header;
-    var trFlags=u32(rOff)&0xffffff;
-    var count=u32(rOff+4); p=rOff+8;
-    var dataOffset=null;
-    if(trFlags&0x000001){ dataOffset=view.getInt32(p); p+=4; }
-    if(trFlags&0x000004){ p+=4; }
-    var mdat=top[idx+1]&&top[idx+1].type==="mdat"?top[idx+1]:null;
-    var cursor=dataOffset!=null?box.start+dataOffset:(mdat?mdat.start+mdat.header:0);
-    if(baseOffset!=null&&dataOffset!=null) cursor=baseOffset+dataOffset;
-    for(var i=0;i<count;i++){
-      var dur=dDur, sz=dSize;
-      if(trFlags&0x000100){ dur=u32(p); p+=4; }
-      if(trFlags&0x000200){ sz=u32(p); p+=4; }
-      if(trFlags&0x000400){ p+=4; }
-      if(trFlags&0x000800){ p+=4; }
-      if(!sz||cursor+sz>bytes.length) throw new Error("fMP4 樣本表唔完整");
-      sizes.push(sz); durations.push(dur||1024); offsets.push(cursor);
-      cursor+=sz;
+  if(!audio||!audio.stsd) throw new Error("MP4 入面搵唔到 AAC 音軌資料");
+  var stsdData=audio.stsd.start+audio.stsd.header;
+  if(typeAtBytes(moovBytes,stsdData+12)!=="mp4a"){
+    throw new Error("音軌唔係 AAC（mp4a），處理唔到");
+  }
+  var entry=stsdData+8;
+  var channels=(moovBytes[entry+24]<<8)|moovBytes[entry+25];
+  var sampleRate=u32At(moovBytes,entry+32)>>16;
+  var fragmented=top.some(function(b){return b.type==="moof";});
+  var info={
+    blob:blob,top:top,ftyp:ftyp,moov:moov,moovBytes:moovBytes,
+    mvhd:mvhd,mehd:mehd,movieTimescale:mvhdInfo.timescale||1000,
+    tkhd:audio.tkhd,mdhd:audio.mdhd,stbl:audio.stbl,stsd:audio.stsd,
+    trackId:audio.trackId,timescale:audio.timescale,
+    channels:channels||2,sampleRate:sampleRate||44100,
+    fragmented:fragmented,hasVideo:hasVideo,
+    durationSec:audio.mdhdDuration?audio.mdhdDuration/audio.timescale:0,
+    totalTicks:0,totalData:0,sizes:null,durations:null,runs:null,fragments:null
+  };
+  var needSamples=(needSamplesMode===true)||(needSamplesMode==="regularOnly"&&!fragmented);
+  var sizes=[],durations=[],runs=[],sampleOffsets=[];
+  function recordSample(offset,size,dur){
+    if(!size||offset<0||offset+size>blob.size){
+      throw new Error("音軌樣本表唔完整，可能下載唔完整");
     }
-  });
-  if(!sizes.length) return null;
-  var totalData=sizes.reduce(function(a,b){return a+b;},0);
+    sizes.push(size); durations.push(dur||1024); sampleOffsets.push(offset);
+    info.totalData+=size;
+    var last=runs[runs.length-1];
+    if(last&&last.offset+last.length===offset) last.length+=size;
+    else runs.push({offset:offset,length:size});
+  }
+  if(fragmented){
+    info.fragments=[];
+    var moofTotal=top.filter(function(b){return b.type==="moof";}).length, moofDone=0;
+    for(var idx=0;idx<top.length;idx++){
+      var box=top[idx];
+      if(box.type!=="moof") continue;
+      if(cancelFlag) throw new Error("已取消");
+      var moofBytes=new Uint8Array(await blob.slice(box.start,box.end).arrayBuffer());
+      var mdat=(top[idx+1]&&top[idx+1].type==="mdat")?top[idx+1]:null;
+      var frag={moof:box,mdat:mdat,durTicks:0,tfdtOffset:-1,tfdtVersion:0};
+      var trafs=parseBoxes(moofBytes,box.header,moofBytes.length)
+        .filter(function(b){return b.type==="traf";});
+      trafs.forEach(function(traf){
+        var trafChildren=childBoxes(moofBytes,traf);
+        var tfhd=findBox(trafChildren,"tfhd");
+        if(!tfhd) return;
+        var fOff=tfhd.start+tfhd.header;
+        var tfFlags=u32At(moofBytes,fOff)&0xffffff;
+        var tfTrackId=u32At(moofBytes,fOff+4);
+        if(info.trackId&&tfTrackId&&tfTrackId!==info.trackId) return;
+        var p=fOff+8, baseOffset=null, dDur=defDur, dSize=defSize;
+        if(tfFlags&0x000001){ baseOffset=u64At(moofBytes,p); p+=8; }
+        if(tfFlags&0x000002){ p+=4; }
+        if(tfFlags&0x000008){ dDur=u32At(moofBytes,p); p+=4; }
+        if(tfFlags&0x000010){ dSize=u32At(moofBytes,p); p+=4; }
+        if(tfFlags&0x000020){ p+=4; }
+        var tfdt=findBox(trafChildren,"tfdt");
+        if(tfdt){
+          frag.tfdtOffset=tfdt.start+tfdt.header+4;
+          frag.tfdtVersion=moofBytes[tfdt.start+tfdt.header];
+        }
+        var cursor=null;
+        trafChildren.filter(function(b){return b.type==="trun";}).forEach(function(trun){
+          var rOff=trun.start+trun.header;
+          var trFlags=u32At(moofBytes,rOff)&0xffffff;
+          var count=u32At(moofBytes,rOff+4);
+          var q=rOff+8, dataOffset=null;
+          if(trFlags&0x000001){ dataOffset=i32At(moofBytes,q); q+=4; }
+          if(trFlags&0x000004){ q+=4; }
+          if(dataOffset!=null){
+            cursor=(baseOffset!=null)?baseOffset+dataOffset:box.start+dataOffset;
+          }else if(cursor==null){
+            cursor=mdat?mdat.start+mdat.header:box.end;
+          }
+          for(var i=0;i<count;i++){
+            var dur=dDur,sz=dSize;
+            if(trFlags&0x000100){ dur=u32At(moofBytes,q); q+=4; }
+            if(trFlags&0x000200){ sz=u32At(moofBytes,q); q+=4; }
+            if(trFlags&0x000400){ q+=4; }
+            if(trFlags&0x000800){ q+=4; }
+            if(!sz) throw new Error("fMP4 樣本表唔完整");
+            frag.durTicks+=dur||1024;
+            if(needSamples) recordSample(cursor,sz,dur);
+            cursor+=sz;
+          }
+        });
+      });
+      info.totalTicks+=frag.durTicks;
+      info.fragments.push(frag);
+      moofDone++;
+      if(onProgress&&moofTotal) onProgress(moofDone/moofTotal);
+    }
+    if(!info.fragments.length||!info.totalTicks){
+      throw new Error("fMP4 入面搵唔到音訊片段");
+    }
+    info.durationSec=info.totalTicks/info.timescale;
+  }else if(needSamples){
+    var stblChildren=childBoxes(moovBytes,audio.stbl);
+    var stsz=findBox(stblChildren,"stsz"), stsc=findBox(stblChildren,"stsc");
+    var stts=findBox(stblChildren,"stts");
+    var stco=findBox(stblChildren,"stco")||findBox(stblChildren,"co64");
+    if(!stsz||!stsc||!stco) throw new Error("MP4 入面搵唔到 AAC 音軌資料");
+    var szOff=stsz.start+stsz.header+4;
+    var sampleSize=u32At(moovBytes,szOff), count=u32At(moovBytes,szOff+4);
+    if(count>3000000) throw new Error("音軌樣本數量異常，已停止處理");
+    var sizeArr=new Uint32Array(count);
+    for(var i2=0;i2<count;i2++) sizeArr[i2]=sampleSize||u32At(moovBytes,szOff+8+i2*4);
+    var coOff=stco.start+stco.header+4;
+    var chunkCount=u32At(moovBytes,coOff), is64=stco.type==="co64";
+    var chunkOffsets=new Float64Array(chunkCount);
+    for(var c=0;c<chunkCount;c++){
+      chunkOffsets[c]=is64?u64At(moovBytes,coOff+4+c*8):u32At(moovBytes,coOff+4+c*4);
+    }
+    var scOff=stsc.start+stsc.header+4, scCount=u32At(moovBytes,scOff), stscEntries=[];
+    for(var s=0;s<scCount;s++){
+      stscEntries.push({first:u32At(moovBytes,scOff+4+s*12),per:u32At(moovBytes,scOff+8+s*12)});
+    }
+    function samplesPerChunk(chunkIdx){
+      var per=stscEntries[0]?stscEntries[0].per:1;
+      stscEntries.forEach(function(e){ if(chunkIdx>=e.first) per=e.per; });
+      return per;
+    }
+    var durArr=new Uint32Array(count);
+    if(stts){
+      var ttOff=stts.start+stts.header+4, ttCount=u32At(moovBytes,ttOff), di=0;
+      for(var t=0;t<ttCount&&di<count;t++){
+        var runCount=u32At(moovBytes,ttOff+4+t*8), runDur=u32At(moovBytes,ttOff+8+t*8);
+        for(var k=0;k<runCount&&di<count;k++) durArr[di++]=runDur||1024;
+      }
+      while(di<count) durArr[di++]=1024;
+    }else{
+      durArr.fill(1024);
+    }
+    var offsets=new Float64Array(count), sIdx=0;
+    for(var ch=0;ch<chunkCount&&sIdx<count;ch++){
+      var off=chunkOffsets[ch], per=samplesPerChunk(ch+1);
+      for(var k2=0;k2<per&&sIdx<count;k2++){
+        offsets[sIdx]=off; off+=sizeArr[sIdx]; sIdx++;
+      }
+    }
+    if(sIdx!==count) throw new Error("音軌樣本表唔完整");
+    for(var i3=0;i3<count;i3++){
+      recordSample(offsets[i3],sizeArr[i3],durArr[i3]);
+      info.totalTicks+=durArr[i3];
+    }
+    info.sampleOffsets=offsets;
+    info.durationSec=info.totalTicks/info.timescale;
+    if(onProgress) onProgress(1);
+  }
+  if(needSamples){
+    info.sizes=sizes; info.durations=durations; info.runs=runs;
+    if(!info.sampleOffsets) info.sampleOffsets=sampleOffsets;
+  }
+  return info;
+}
+function checkParsedDuration(info){
+  if(info.durationSec>MAX_DURATION+10){
+    var e=new Error("影片長 "+fmtDur(info.durationSec)+"，超過 5 小時上限，唔支援轉換。");
+    e.fatal=true; throw e;
+  }
+}
 
-  function rawBox(box){ return bytes.slice(box.start,box.end); }
-  function makeBox(type,payload){
-    var out=new Uint8Array(8+payload.length), v=new DataView(out.buffer);
-    v.setUint32(0,out.length);
+/* ---------- 組裝普通 M4A（header 新造，音訊數據用 Blob.slice 引用） ---------- */
+function makeBoxBytes(type,payload){
+  var out=new Uint8Array(8+payload.length), v=new DataView(out.buffer);
+  v.setUint32(0,out.length);
+  for(var i=0;i<4;i++) out[4+i]=type.charCodeAt(i);
+  out.set(payload,8);
+  return out;
+}
+function boxHeaderBytes(type,payloadLen){
+  var total=payloadLen+8, out, v;
+  if(total>0xffffffff){
+    out=new Uint8Array(16); v=new DataView(out.buffer);
+    v.setUint32(0,1);
     for(var i=0;i<4;i++) out[4+i]=type.charCodeAt(i);
-    out.set(payload,8);
+    v.setBigUint64(8,BigInt(total));
     return out;
   }
-  function concat(parts){
-    var len=parts.reduce(function(a,p2){return a+p2.length;},0), out=new Uint8Array(len), o=0;
-    parts.forEach(function(p2){ out.set(p2,o); o+=p2.length; });
-    return out;
+  out=new Uint8Array(8); v=new DataView(out.buffer);
+  v.setUint32(0,total);
+  for(var j=0;j<4;j++) out[4+j]=type.charCodeAt(j);
+  return out;
+}
+function fullBoxBytes(type,body){
+  var payload=new Uint8Array(4+body.length);
+  payload.set(body,4);
+  return makeBoxBytes(type,payload);
+}
+function buildM4aBlob(info,sizes,durations,dataParts,totalData,mediaTicks){
+  var count=sizes.length;
+  var movieTicks=mediaTicks/info.timescale*info.movieTimescale;
+  function rawCopy(box){ return box?info.moovBytes.slice(box.start,box.end):null; }
+  var mvhdBox=rawCopy(info.mvhd);
+  if(mvhdBox&&info.mvhd){
+    patchTimescaleDuration(mvhdBox,{start:0,header:info.mvhd.header},movieTicks);
   }
-  function fullBoxPayload(versionFlags,body){
-    var head=new Uint8Array(4); new DataView(head.buffer).setUint32(0,versionFlags);
-    return concat([head,body]);
+  var tkhdBox=rawCopy(info.tkhd);
+  if(tkhdBox&&info.tkhd){
+    patchTkhdDuration(tkhdBox,{start:0,header:info.tkhd.header},movieTicks);
+    var tv=new DataView(tkhdBox.buffer,tkhdBox.byteOffset,tkhdBox.byteLength);
+    tv.setUint32(tkhdBox.length-8,0); tv.setUint32(tkhdBox.length-4,0); /* 闊高清零 */
   }
-  var mvhdBox=mvhd?rawBox(mvhd):null;
-  var tkhdBox=info.tkhd?rawBox(info.tkhd):null;
-  if(tkhdBox){ tkhdBox=new Uint8Array(tkhdBox); var tv=new DataView(tkhdBox.buffer);
-    tv.setUint32(tkhdBox.length-8,0); tv.setUint32(tkhdBox.length-4,0); }
-  var mdhdBox=info.mdhd?rawBox(info.mdhd):null;
-  var hdlrPayload=(function(){
-    var body=new Uint8Array(24+13), v=new DataView(body.buffer);
-    v.setUint32(4,0x736f756e);
-    var name="SoundHandler\0";
-    for(var i=0;i<name.length;i++) body[24+i]=name.charCodeAt(i);
-    return fullBoxPayload(0,body);
-  })();
-  var smhdBox=makeBox("smhd",fullBoxPayload(0,new Uint8Array(4)));
-  var drefBox=makeBox("dinf",makeBox("dref",fullBoxPayload(0,concat([
-    (function(){ var n=new Uint8Array(4); new DataView(n.buffer).setUint32(0,1); return n; })(),
-    makeBox("url ",fullBoxPayload(1,new Uint8Array(0)))
-  ]))));
+  var mdhdBox=rawCopy(info.mdhd);
+  if(mdhdBox&&info.mdhd){
+    patchTimescaleDuration(mdhdBox,{start:0,header:info.mdhd.header},mediaTicks);
+  }
+  var hdlrBody=new Uint8Array(4+4+12+13), hv=new DataView(hdlrBody.buffer);
+  hv.setUint32(4,0x736f756e); /* soun */
+  var hname="SoundHandler\0";
+  for(var hi=0;hi<hname.length;hi++) hdlrBody[20+hi]=hname.charCodeAt(hi);
+  var hdlrBox=fullBoxBytes("hdlr",hdlrBody);
+  var smhdBox=fullBoxBytes("smhd",new Uint8Array(4));
+  var drefCount=new Uint8Array(4);
+  new DataView(drefCount.buffer).setUint32(0,1);
+  var urlBody=new Uint8Array(4);
+  new DataView(urlBody.buffer).setUint32(0,1); /* self-contained */
+  var dinfBox=makeBoxBytes("dinf",
+    makeBoxBytes("dref",concatBytes([new Uint8Array(4),drefCount,makeBoxBytes("url ",urlBody)])));
+  /* stts：合併相同 duration */
   var sttsEntries=[];
-  durations.forEach(function(d){
-    var last=sttsEntries[sttsEntries.length-1];
+  for(var di=0;di<count;di++){
+    var d=durations[di]||1024, last=sttsEntries[sttsEntries.length-1];
     if(last&&last.dur===d) last.count++;
     else sttsEntries.push({count:1,dur:d});
-  });
-  var sttsBox=makeBox("stts",fullBoxPayload(0,(function(){
-    var b=new Uint8Array(4+sttsEntries.length*8),v=new DataView(b.buffer);
-    v.setUint32(0,sttsEntries.length);
-    sttsEntries.forEach(function(e,i){ v.setUint32(4+i*8,e.count); v.setUint32(8+i*8,e.dur); });
-    return b; })()));
-  var stscBox=makeBox("stsc",fullBoxPayload(0,(function(){
-    var b=new Uint8Array(16),v=new DataView(b.buffer);
-    v.setUint32(0,1); v.setUint32(4,1); v.setUint32(8,sizes.length); v.setUint32(12,1); return b; })()));
-  var stszBox=makeBox("stsz",fullBoxPayload(0,(function(){
-    var b=new Uint8Array(8+sizes.length*4),v=new DataView(b.buffer);
-    v.setUint32(0,0); v.setUint32(4,sizes.length);
-    sizes.forEach(function(sz,i){ v.setUint32(8+i*4,sz); });
-    return b; })()));
-  function stcoBox(dataOffset){
-    return makeBox("stco",fullBoxPayload(0,(function(){
-      var b=new Uint8Array(8),v=new DataView(b.buffer);
-      v.setUint32(0,1); v.setUint32(4,dataOffset); return b; })()));
   }
-  var ftyp=makeBox("ftyp",(function(){
-    var brands=["M4A ","M4A ","mp42","isom"], b=new Uint8Array(8+brands.length*4-4);
-    brands.forEach(function(br,i){ for(var j=0;j<4;j++) b[i*4+j]=br.charCodeAt(j); });
-    new DataView(b.buffer).setUint32(4,0);
-    return b;
-  })());
-  function buildMoov(dataOffset){
-    var stbl=makeBox("stbl",concat([rawBox(info.stsd),sttsBox,stscBox,stszBox,stcoBox(dataOffset)]));
-    var minf=makeBox("minf",concat([smhdBox,drefBox,stbl]));
-    var mdiaParts=[]; if(mdhdBox)mdiaParts.push(mdhdBox);
-    mdiaParts.push(makeBox("hdlr",hdlrPayload)); mdiaParts.push(minf);
-    var mdia=makeBox("mdia",concat(mdiaParts));
-    var trakParts=[]; if(tkhdBox)trakParts.push(tkhdBox); trakParts.push(mdia);
-    var trak=makeBox("trak",concat(trakParts));
-    var moovParts=[]; if(mvhdBox)moovParts.push(mvhdBox); moovParts.push(trak);
-    return makeBox("moov",concat(moovParts));
+  var sttsBox=(function(){
+    var out=new Uint8Array(8+4+4+sttsEntries.length*8);
+    var v=new DataView(out.buffer);
+    v.setUint32(0,out.length);
+    "stts".split("").forEach(function(ch,i){ out[4+i]=ch.charCodeAt(0); });
+    v.setUint32(12,sttsEntries.length);
+    sttsEntries.forEach(function(e,i){
+      v.setUint32(16+i*8,e.count); v.setUint32(20+i*8,e.dur);
+    });
+    return out;
+  })();
+  var stscBox=(function(){
+    var out=new Uint8Array(28), v=new DataView(out.buffer);
+    v.setUint32(0,28);
+    "stsc".split("").forEach(function(ch,i){ out[4+i]=ch.charCodeAt(0); });
+    v.setUint32(12,1); v.setUint32(16,1); v.setUint32(20,count); v.setUint32(24,1);
+    return out;
+  })();
+  var stszBox=(function(){
+    var out=new Uint8Array(8+4+4+4+count*4);
+    var v=new DataView(out.buffer);
+    v.setUint32(0,out.length);
+    "stsz".split("").forEach(function(ch,i){ out[4+i]=ch.charCodeAt(0); });
+    v.setUint32(12,0); v.setUint32(16,count);
+    for(var i=0;i<count;i++) v.setUint32(20+i*4,sizes[i]);
+    return out;
+  })();
+  var stsdBox=rawCopy(info.stsd);
+  var ftyp=(function(){
+    var brands=["M4A ","M4A ","mp42","isom"];
+    var payload=new Uint8Array(brands.length*4);
+    brands.forEach(function(br,i){
+      for(var j=0;j<4;j++) payload[i*4+j]=br.charCodeAt(j);
+    });
+    new DataView(payload.buffer).setUint32(4,0);
+    return makeBoxBytes("ftyp",payload);
+  })();
+  var mdatHeaderLen=(totalData+8>0xffffffff)?16:8;
+  function layout(co64){
+    var stcoLen=co64?24:20;
+    var stblLen=stsdBox.length+sttsBox.length+stscBox.length+stszBox.length+stcoLen;
+    var minfLen=smhdBox.length+dinfBox.length+8+stblLen;
+    var mdiaLen=(mdhdBox?mdhdBox.length:0)+hdlrBox.length+8+minfLen;
+    var trakLen=(tkhdBox?tkhdBox.length:0)+8+mdiaLen;
+    var moovLen=(mvhdBox?mvhdBox.length:0)+8+trakLen;
+    var dataOffset=ftyp.length+8+moovLen+mdatHeaderLen;
+    return {stcoLen:stcoLen,stblLen:stblLen,minfLen:minfLen,mdiaLen:mdiaLen,
+            trakLen:trakLen,moovLen:moovLen,dataOffset:dataOffset};
   }
-  var moovLen=buildMoov(0).length;
-  var moovBox=buildMoov(ftyp.length+moovLen+8);
-  var mdatHead=new Uint8Array(8), mhv=new DataView(mdatHead.buffer);
-  if(8+totalData>0xffffffff) return null;
-  mhv.setUint32(0,8+totalData);
-  "mdat".split("").forEach(function(ch,i){ mdatHead[4+i]=ch.charCodeAt(0); });
-  var out=new Uint8Array(ftyp.length+moovBox.length+8+totalData), o=0;
-  out.set(ftyp,o); o+=ftyp.length;
-  out.set(moovBox,o); o+=moovBox.length;
-  out.set(mdatHead,o); o+=8;
-  offsets.forEach(function(off,i){
-    out.set(bytes.subarray(off,off+sizes[i]),o); o+=sizes[i];
-  });
-  return out.buffer;
+  var lay=layout(false), useCo64=false;
+  if(lay.dataOffset>0xffffffff){ useCo64=true; lay=layout(true); }
+  var stcoBox=(function(){
+    var out=new Uint8Array(lay.stcoLen), v=new DataView(out.buffer);
+    v.setUint32(0,lay.stcoLen);
+    (useCo64?"co64":"stco").split("").forEach(function(ch,i){ out[4+i]=ch.charCodeAt(0); });
+    v.setUint32(12,1);
+    if(useCo64) v.setBigUint64(16,BigInt(lay.dataOffset));
+    else v.setUint32(16,lay.dataOffset);
+    return out;
+  })();
+  var mdatHead=boxHeaderBytes("mdat",totalData);
+  var parts=[ftyp,boxHeaderBytes("moov",lay.moovLen)];
+  if(mvhdBox) parts.push(mvhdBox);
+  parts.push(boxHeaderBytes("trak",lay.trakLen));
+  if(tkhdBox) parts.push(tkhdBox);
+  parts.push(boxHeaderBytes("mdia",lay.mdiaLen));
+  if(mdhdBox) parts.push(mdhdBox);
+  parts.push(hdlrBox);
+  parts.push(boxHeaderBytes("minf",lay.minfLen));
+  parts.push(smhdBox); parts.push(dinfBox);
+  parts.push(boxHeaderBytes("stbl",lay.stblLen));
+  parts.push(stsdBox); parts.push(sttsBox); parts.push(stscBox);
+  parts.push(stszBox); parts.push(stcoBox);
+  parts.push(mdatHead);
+  dataParts.forEach(function(p){ parts.push(p); });
+  return new Blob(parts,{type:"audio/mp4"});
+}
+function concatBytes(parts){
+  var len=parts.reduce(function(a,p){return a+p.length;},0);
+  var out=new Uint8Array(len),o=0;
+  parts.forEach(function(p){ out.set(p,o); o+=p.length; });
+  return out;
 }
 
-/* ---------- MP3 編碼 ---------- */
-function decodeAudio(arrayBuffer,durationHint){
-  var AC=window.AudioContext||window.webkitAudioContext;
-  if(!AC) return Promise.reject(new Error("呢個瀏覽器唔支援 Web Audio，解唔到音訊；可以改揀 M4A"));
-  var rate=(durationHint&&durationHint>600)?32000:44100;
-  var ctx;
-  try{ ctx=new AC({sampleRate:rate}); }catch(e){ ctx=new AC(); }
-  return ctx.decodeAudioData(arrayBuffer.slice(0)).then(function(buffer){
-    if(ctx.close) ctx.close().catch(function(){});
-    return buffer;
-  },function(err){
-    if(ctx.close) ctx.close().catch(function(){});
-    throw new Error("瀏覽器解唔開呢個音訊串流（可能係格式唔支援或記憶體不足）；長片可以改揀 M4A 試下");
-  });
+async function processM4aBlob(blob,kind,onProgress){
+  var info=await parseMp4(blob,true,function(p){ if(onProgress) onProgress(p*0.9); });
+  checkParsedDuration(info);
+  if(!info.fragmented&&!info.hasVideo&&kind!=="mp4video"){
+    /* 已經係普通 M4A：直接用原 Blob，零複製 */
+    if(onProgress) onProgress(1);
+    return {blob:blob,duration:info.durationSec};
+  }
+  var dataParts=info.runs.map(function(r){ return blob.slice(r.offset,r.offset+r.length); });
+  var out=buildM4aBlob(info,info.sizes,info.durations,dataParts,info.totalData,info.totalTicks);
+  if(onProgress) onProgress(1);
+  return {blob:out,duration:info.durationSec};
 }
-function encodeMp3(buffer,onProgress){
-  return new Promise(function(resolve,reject){
-    if(typeof lamejs==="undefined"||!lamejs.Mp3Encoder){
-      reject(new Error("MP3 編碼器載入失敗")); return;
-    }
-    var channels=Math.min(2,buffer.numberOfChannels);
-    var sampleRate=buffer.sampleRate;
-    var bitrate=sampleRate<=32000?96:128;
-    var encoder=new lamejs.Mp3Encoder(channels,sampleRate,bitrate);
-    var left=buffer.getChannelData(0);
-    var right=channels>1?buffer.getChannelData(1):left;
-    var total=buffer.length, pos=0, parts=[], CHUNK=1152, sinceYield=0;
-    function step(){
-      if(cancelFlag){ reject(new Error("已取消")); return; }
-      try{
-        while(pos<total){
-          var n=Math.min(CHUNK,total-pos);
-          var l=new Int16Array(n), r=new Int16Array(n);
-          for(var i=0;i<n;i++){
-            var a=left[pos+i], b=right[pos+i];
-            l[i]=a<0?Math.max(-32768,a*32768):Math.min(32767,a*32767);
-            r[i]=b<0?Math.max(-32768,b*32768):Math.min(32767,b*32767);
-          }
-          var data=encoder.encodeBuffer(l,r);
-          if(data.length) parts.push(new Uint8Array(data));
-          pos+=n; sinceYield++;
-          if(sinceYield>=160){ /* 約 4 秒音訊讓一次俾介面更新 */
-            sinceYield=0;
-            onProgress(pos/total);
-            setTimeout(step,0);
-            return;
-          }
+
+/* ---------- MP3：逐段解碼 + 連續編碼 ---------- */
+function createMp3Collector(channels,sampleRate,bitrate){
+  if(typeof lamejs==="undefined"||!lamejs.Mp3Encoder){
+    throw new Error("MP3 編碼器載入失敗");
+  }
+  var encoder=new lamejs.Mp3Encoder(channels,sampleRate,bitrate);
+  var parts=[],blobParts=[],buffered=0;
+  return {
+    push:function(data){
+      if(!data||!data.length) return;
+      parts.push(data); buffered+=data.length;
+      if(buffered>=8*1024*1024){ /* 定期封入 Blob，唔好成份 MP3 留喺 JS 記憶體 */
+        blobParts.push(new Blob(parts,{type:"audio/mpeg"}));
+        parts=[]; buffered=0;
+      }
+    },
+    encodePcm:async function(buffer,maxSamples,onProgress){
+      var left=buffer.getChannelData(0);
+      var right=channels>1&&buffer.numberOfChannels>1?buffer.getChannelData(1):left;
+      var total=Math.min(buffer.length,maxSamples||buffer.length),pos=0,sinceYield=0;
+      while(pos<total){
+        if(cancelFlag) throw new Error("已取消");
+        var n=Math.min(1152,total-pos);
+        var l=new Int16Array(n),r=new Int16Array(n);
+        for(var i=0;i<n;i++){
+          var a=left[pos+i],b=right[pos+i];
+          l[i]=a<0?Math.max(-32768,a*32768):Math.min(32767,a*32767);
+          r[i]=b<0?Math.max(-32768,b*32768):Math.min(32767,b*32767);
         }
-        var tail=encoder.flush();
-        if(tail.length) parts.push(new Uint8Array(tail));
-        onProgress(1);
-        resolve(new Blob(parts,{type:"audio/mpeg"}));
-      }catch(err){ reject(err); }
+        this.push(encoder.encodeBuffer(l,r));
+        pos+=n; sinceYield++;
+        if(sinceYield>=96){ /* 約 2–3 秒音訊讓一次俾介面 */
+          sinceYield=0;
+          if(onProgress) onProgress(pos/total);
+          await delay(0);
+        }
+      }
+      if(onProgress) onProgress(1);
+    },
+    finish:function(){
+      this.push(encoder.flush());
+      if(parts.length) blobParts.push(new Blob(parts,{type:"audio/mpeg"}));
+      parts=[]; buffered=0;
+      return new Blob(blobParts,{type:"audio/mpeg"});
     }
-    step();
+  };
+}
+function makeAudioContext(rate){
+  var AC=window.AudioContext||window.webkitAudioContext;
+  if(!AC) throw new Error("呢個瀏覽器唔支援 Web Audio，解唔到音訊；可以改揀 M4A");
+  try{ return new AC({sampleRate:rate}); }catch(e){ return new AC(); }
+}
+async function decodeSegment(ctx,arrayBuffer){
+  try{
+    return await ctx.decodeAudioData(arrayBuffer);
+  }catch(err){
+    throw new Error("瀏覽器解唔開呢段音訊（可能係格式唔支援或記憶體不足）；長片可以改揀 M4A 試下");
+  }
+}
+async function processMp3Blob(blob,kind,meta,onProgress){
+  var longForm=(meta.duration||0)>600;
+  var targetRate=longForm?32000:44100;
+  var bitrate=longForm?96:128;
+  if(kind==="webm"){
+    /* WebM/Opus 後備來源：冇分段解碼，成份解碼。長片會好食記憶體，
+       所以只係其他來源全部失敗先會行到呢度。 */
+    var ctxW=makeAudioContext(targetRate);
+    try{
+      var bufW=await blob.arrayBuffer();
+      var bufferW=await decodeSegment(ctxW,bufW);
+      bufW=null;
+      if(bufferW.duration>MAX_DURATION+5){
+        var e=new Error("影片長 "+fmtDur(bufferW.duration)+"，超過 5 小時上限，唔支援轉換。");
+        e.fatal=true; throw e;
+      }
+      var collectorW=createMp3Collector(Math.min(2,bufferW.numberOfChannels),bufferW.sampleRate,bitrate);
+      await collectorW.encodePcm(bufferW,bufferW.length,function(p){
+        if(onProgress) onProgress(p);
+      });
+      return {blob:collectorW.finish(),duration:bufferW.duration};
+    }finally{
+      if(ctxW.close) ctxW.close().catch(function(){});
+    }
+  }
+  var info=await parseMp4(blob,true,function(p){
+    if(onProgress) onProgress(p*0.05);
   });
+  checkParsedDuration(info);
+  if(info.durationSec>600){ targetRate=32000; bitrate=96; }
+  var ctx=makeAudioContext(targetRate);
+  var collector=null,doneSec=0,totalSec=info.durationSec||1;
+  var segmentSec=120; /* 每段約 2 分鐘：32kHz 立體聲 PCM 約 31MB，手機都頂得住 */
+  async function handleSegment(segBlob,segDurSec){
+    var buf=await segBlob.arrayBuffer();
+    var buffer=await decodeSegment(ctx,buf);
+    buf=null;
+    if(!collector){
+      collector=createMp3Collector(Math.min(2,buffer.numberOfChannels),buffer.sampleRate,bitrate);
+    }
+    /* AAC 每段解碼會多咗 priming/padding 樣本，截返做應有長度，避免段段加靜音 */
+    var expected=Math.round(segDurSec*buffer.sampleRate);
+    var maxSamples=(buffer.length>expected+buffer.sampleRate*0.05)?expected:buffer.length;
+    await collector.encodePcm(buffer,maxSamples,null);
+    buffer=null;
+    doneSec+=segDurSec;
+    if(onProgress) onProgress(0.05+0.95*Math.min(1,doneSec/totalSec));
+  }
+  try{
+    /* 每段組裝成普通 M4A 先解碼（唔用 fMP4 段），兼容多啲瀏覽器；
+       音訊數據用 Blob.slice 引用，唔複製成份檔案 */
+    var count=info.sizes.length,startIdx=0;
+    while(startIdx<count){
+      if(cancelFlag) throw new Error("已取消");
+      var segTicks=0,endIdx=startIdx,segData=0;
+      while(endIdx<count&&segTicks<segmentSec*info.timescale){
+        segTicks+=info.durations[endIdx]||1024;
+        segData+=info.sizes[endIdx];
+        endIdx++;
+      }
+      var dataParts=[],runStart=null,runEnd=null;
+      for(var s2=startIdx;s2<endIdx;s2++){
+        var off=info.sampleOffsets[s2],sz=info.sizes[s2];
+        if(runStart!=null&&off===runEnd){ runEnd=off+sz; }
+        else{
+          if(runStart!=null) dataParts.push(blob.slice(runStart,runEnd));
+          runStart=off; runEnd=off+sz;
+        }
+      }
+      if(runStart!=null) dataParts.push(blob.slice(runStart,runEnd));
+      var segM4a=buildM4aBlob(info,info.sizes.slice(startIdx,endIdx),
+        info.durations.slice(startIdx,endIdx),dataParts,segData,segTicks);
+      await handleSegment(segM4a,segTicks/info.timescale);
+      startIdx=endIdx;
+    }
+  }finally{
+    if(ctx.close) ctx.close().catch(function(){});
+  }
+  if(!collector) throw new Error("解唔到任何音訊段");
+  if(onProgress) onProgress(1);
+  return {blob:collector.finish(),duration:info.durationSec};
 }
 
-/* ---------- 紀錄（IndexedDB） ---------- */
+
+/* ---------- 紀錄（IndexedDB） ----------
+   資料同檔案分開兩個 store：開頁只讀資料，唔會將所有音訊檔載入記憶體；
+   檔案要撳「載入」先讀。長檔案（超過約 64MB）只存資料，唔存完整檔案，
+   避免塞爆瀏覽器配額，令轉換完成之後先失敗。 */
 var idbPromise=null;
 function openDb(){
   if(idbPromise) return idbPromise;
   idbPromise=new Promise(function(resolve,reject){
     if(!window.indexedDB){ reject(new Error("no idb")); return; }
-    var req=indexedDB.open("yt-audio-html",1);
-    req.onupgradeneeded=function(){
-      req.result.createObjectStore("records",{keyPath:"id"});
+    var req=indexedDB.open("yt-audio-html",2);
+    req.onupgradeneeded=function(event){
+      var db=req.result;
+      if(!db.objectStoreNames.contains("records")){
+        db.createObjectStore("records",{keyPath:"id"});
+      }
+      if(!db.objectStoreNames.contains("blobs")){
+        db.createObjectStore("blobs",{keyPath:"id"});
+      }
+      if(event.oldVersion>=1&&event.oldVersion<2){
+        /* 舊版紀錄連檔案一齊存喺 records，搬檔案去 blobs store */
+        var tx=req.transaction;
+        var recStore=tx.objectStore("records");
+        var blobStore=tx.objectStore("blobs");
+        var cursorReq=recStore.openCursor();
+        cursorReq.onsuccess=function(){
+          var cursor=cursorReq.result;
+          if(!cursor) return;
+          var val=cursor.value;
+          if(val&&val.blob){
+            blobStore.put({id:val.id,blob:val.blob});
+            val.size=val.blob.size;
+            val.storedBlob=true;
+            delete val.blob;
+            cursor.update(val);
+          }else if(val){
+            val.storedBlob=false;
+            cursor.update(val);
+          }
+          cursor.continue();
+        };
+      }
     };
     req.onsuccess=function(){ resolve(req.result); };
     req.onerror=function(){ reject(req.error); };
+    req.onblocked=function(){ reject(new Error("idb blocked")); };
   });
   return idbPromise;
 }
-function idbTx(mode,fn){
+function idbTx(storeNames,mode,fn){
   return openDb().then(function(db){
     return new Promise(function(resolve,reject){
-      var tx=db.transaction("records",mode), store=tx.objectStore("records");
-      var req=fn(store);
+      var tx=db.transaction(storeNames,mode);
+      var req;
+      try{ req=fn(tx); }catch(err){ reject(err); return; }
       tx.oncomplete=function(){ resolve(req?req.result:undefined); };
       tx.onerror=function(){ reject(tx.error); };
-      tx.onabort=function(){ reject(tx.error); };
+      tx.onabort=function(){ reject(tx.error||new Error("idb abort")); };
     });
   });
 }
 var memoryRecords=[];
-function saveRecord(rec){
-  return idbTx("readwrite",function(store){ return store.put(rec); })
-    .catch(function(){ memoryRecords.unshift(rec); });
+function saveRecord(rec,storeBlob){
+  var meta={
+    id:rec.id,videoId:rec.videoId,title:rec.title,format:rec.format,
+    duration:rec.duration,createdAt:rec.createdAt,source:rec.source,
+    size:rec.blob?rec.blob.size:0,storedBlob:!!storeBlob
+  };
+  function putMetaOnly(){
+    meta.storedBlob=false;
+    return idbTx(["records"],"readwrite",function(tx){
+      return tx.objectStore("records").put(meta);
+    }).then(function(){ return {storedBlob:false}; });
+  }
+  function attempt(){
+    if(!storeBlob) return putMetaOnly();
+    return idbTx(["records","blobs"],"readwrite",function(tx){
+      tx.objectStore("records").put(meta);
+      return tx.objectStore("blobs").put({id:rec.id,blob:rec.blob});
+    }).then(function(){ return {storedBlob:true}; });
+  }
+  var precheck=Promise.resolve();
+  if(storeBlob&&navigator.storage&&navigator.storage.estimate){
+    precheck=navigator.storage.estimate().then(function(est){
+      if(est&&est.quota&&est.usage!=null&&est.usage+meta.size>est.quota*0.95){
+        storeBlob=false;
+      }
+    }).catch(function(){});
+  }
+  return precheck.then(attempt).catch(function(){
+    /* 配額唔夠或者寫入失敗：退而求其次只存資料，唔好令成個轉換當失敗 */
+    if(storeBlob) return putMetaOnly().catch(function(){
+      memoryRecords.unshift(rec);
+      return {storedBlob:false};
+    });
+    memoryRecords.unshift(rec);
+    return {storedBlob:false};
+  });
 }
 function loadRecords(){
-  return idbTx("readonly",function(store){ return store.getAll(); })
-    .then(function(all){
-      all=(all||[]).concat(memoryRecords);
-      all.sort(function(a,b){return b.createdAt-a.createdAt;});
-      return all;
-    })
-    .catch(function(){ return memoryRecords.slice(); });
+  return idbTx(["records"],"readonly",function(tx){
+    return tx.objectStore("records").getAll();
+  }).then(function(all){
+    all=(all||[]).concat(memoryRecords);
+    all.sort(function(a,b){return b.createdAt-a.createdAt;});
+    return all;
+  }).catch(function(){ return memoryRecords.slice(); });
+}
+function getRecordBlob(rec){
+  if(rec.blob) return Promise.resolve(rec.blob);
+  return idbTx(["blobs"],"readonly",function(tx){
+    return tx.objectStore("blobs").get(rec.id);
+  }).then(function(row){ return row?row.blob:null; });
 }
 function deleteRecord(id){
   memoryRecords=memoryRecords.filter(function(r){return r.id!==id;});
-  return idbTx("readwrite",function(store){ return store.delete(id); }).catch(function(){});
+  return idbTx(["records","blobs"],"readwrite",function(tx){
+    tx.objectStore("records").delete(id);
+    return tx.objectStore("blobs").delete(id);
+  }).catch(function(){});
 }
 function clearRecords(){
   memoryRecords=[];
-  return idbTx("readwrite",function(store){ return store.clear(); }).catch(function(){});
+  return idbTx(["records","blobs"],"readwrite",function(tx){
+    tx.objectStore("records").clear();
+    return tx.objectStore("blobs").clear();
+  }).catch(function(){});
 }
 
 var historyUrls=[];
@@ -1326,12 +1647,11 @@ function renderHistory(){
     box.innerHTML="";
     $("historyTools").hidden=!records.length;
     if(!records.length){
-      box.innerHTML='<p class="empty">未有紀錄。轉換完成嘅音訊會存喺呢部裝置嘅瀏覽器入面，重新開頁都仲喺度。</p>';
+      box.innerHTML='<p class="empty">未有紀錄。轉換完成嘅音訊會存喺呢部裝置嘅瀏覽器入面，重新開頁都仲喺度；太長嘅檔案只會存紀錄資料。</p>';
       return;
     }
     records.forEach(function(rec){
       var item=document.createElement("div"); item.className="histitem";
-      var url=URL.createObjectURL(rec.blob); historyUrls.push(url);
       var date=new Date(rec.createdAt);
       var title=document.createElement("div"); title.className="title";
       var badge=document.createElement("span"); badge.className="badge";
@@ -1339,21 +1659,57 @@ function renderHistory(){
       title.appendChild(badge);
       title.appendChild(document.createTextNode(rec.title||rec.videoId));
       var sub=document.createElement("div"); sub.className="sub";
-      sub.textContent=[fmtDur(rec.duration),fmtSize(rec.blob.size),
+      var size=rec.size||(rec.blob?rec.blob.size:0);
+      sub.textContent=[fmtDur(rec.duration),size?fmtSize(size):"",
         date.toLocaleString("zh-Hant")].filter(Boolean).join(" · ");
-      var audio=document.createElement("audio");
-      audio.controls=true; audio.preload="metadata"; audio.src=url;
+      item.appendChild(title); item.appendChild(sub);
       var row=document.createElement("div"); row.className="btnrow";
-      var dl=document.createElement("a"); dl.className="dl"; dl.href=url;
-      dl.download=safeName(rec.title,rec.format); dl.textContent="下載";
       var del=document.createElement("button"); del.type="button";
       del.className="ghost smallbtn"; del.textContent="刪除";
       del.addEventListener("click",function(){
         deleteRecord(rec.id).then(renderHistory);
       });
-      row.appendChild(dl); row.appendChild(del);
-      item.appendChild(title); item.appendChild(sub);
-      item.appendChild(audio); item.appendChild(row);
+      function showPlayer(blob){
+        var url=URL.createObjectURL(blob); historyUrls.push(url);
+        var audio=document.createElement("audio");
+        audio.controls=true; audio.preload="metadata"; audio.src=url;
+        var dl=document.createElement("a"); dl.className="dl"; dl.href=url;
+        dl.download=safeName(rec.title,rec.format); dl.textContent="下載";
+        item.insertBefore(audio,row);
+        row.insertBefore(dl,row.firstChild);
+      }
+      if(rec.storedBlob||rec.blob){
+        if(size&&size<=20*1024*1024){
+          getRecordBlob(rec).then(function(blob){ if(blob) showPlayer(blob); });
+        }else{
+          var loadBtn=document.createElement("button"); loadBtn.type="button";
+          loadBtn.className="ghost smallbtn"; loadBtn.textContent="載入播放／下載";
+          loadBtn.addEventListener("click",function(){
+            loadBtn.disabled=true; loadBtn.textContent="載入緊…";
+            getRecordBlob(rec).then(function(blob){
+              if(blob){ showPlayer(blob); loadBtn.remove(); }
+              else{ loadBtn.disabled=false; loadBtn.textContent="載入唔到，再試"; }
+            }).catch(function(){
+              loadBtn.disabled=false; loadBtn.textContent="載入唔到，再試";
+            });
+          });
+          row.appendChild(loadBtn);
+        }
+      }else{
+        var note=document.createElement("div"); note.className="sub";
+        note.textContent="長檔案只存咗紀錄資料，冇存完整檔案；要再攞檔案請重新轉換。";
+        item.appendChild(note);
+        var again=document.createElement("button"); again.type="button";
+        again.className="ghost smallbtn"; again.textContent="重新轉換";
+        again.addEventListener("click",function(){
+          urlInput.value="https://www.youtube.com/watch?v="+rec.videoId;
+          urlInput.focus();
+          window.scrollTo({top:0,behavior:"smooth"});
+        });
+        row.appendChild(again);
+      }
+      row.appendChild(del);
+      item.appendChild(row);
       box.appendChild(item);
     });
   });
@@ -1361,6 +1717,7 @@ function renderHistory(){
 $("clearHistory").addEventListener("click",function(){
   clearRecords().then(renderHistory);
 });
+
 
 /* ---------- 主流程 ---------- */
 cancelBtn.addEventListener("click",function(){
@@ -1391,43 +1748,37 @@ convertBtn.addEventListener("click",function(){
   getMetadata(id).then(function(m){
     meta=m;
     if(meta.live) throw new Error("呢條係直播，唔支援轉換；等直播完咗變成普通影片再試。");
-    if(meta.duration>7200){
-      throw new Error("影片長 "+fmtDur(meta.duration)+"，超過 2 小時上限，唔支援轉換。");
+    if(meta.duration>MAX_DURATION){
+      var tooLong=new Error("影片長 "+fmtDur(meta.duration)+"，超過 5 小時上限，唔支援轉換。");
+      tooLong.fatal=true; throw tooLong;
     }
     addLog("影片：「"+(meta.title||id)+"」"+(meta.duration?"（"+fmtDur(meta.duration)+"）":"")+"，資料來源："+meta.source);
-    if(meta.duration>600&&format==="mp3"){
+    if(meta.duration>LONG_WARN_DURATION){
+      var estSize=meta.sizes["140"]?("，音訊檔約 "+fmtSize(meta.sizes["140"])):"";
+      showNotice("warn","呢條片超過 2 小時"+estSize+"，檔案會好大，下載同轉換需時較耐，請保持頁面開啟同接駁電源。建議用 M4A；MP3 會更食時間同裝置資源。轉完記得即時下載，長檔案唔會存入紀錄。");
+      addLog("長片提示：檔案好大，請保持頁面開啟；建議 M4A，MP3 會耐好多。");
+    }else if(meta.duration>600&&format==="mp3"){
       addLog("長片轉 MP3 需時較耐，會用較多裝置資源，請保持頁面開啟。");
     }
     var attempts=buildAttempts(id,meta), i=0;
     function processAttempt(got){
-      if(format==="m4a"){
-        if(got.kind==="mp4video"){
-          setProgress(60,"抽緊 AAC 音軌做 M4A");
-          var m4aBuf=extractM4a(got.buf);
-          return Promise.resolve({blob:new Blob([m4aBuf],{type:"audio/mp4"}),source:got.label,duration:meta.duration});
+      var label=(format==="m4a")
+        ? "整理緊 M4A（分段處理，唔好關頁）"
+        : "分段解碼同編碼 MP3（唔好關頁）";
+      setProgress(55,label);
+      var work=(format==="m4a")
+        ? processM4aBlob(got.blob,got.kind,function(p){ setProgress(55+p*43,label); })
+        : processMp3Blob(got.blob,got.kind,meta,function(p){ setProgress(55+p*43,label); });
+      return work.then(function(out){
+        out.source=got.label;
+        return out;
+      }).catch(function(err){
+        if(meta.duration>1800&&!cancelFlag&&err&&!err.fatal){
+          /* 長片下載完先處理失敗，唔好自動由頭再下載其他來源浪費流量 */
+          err.fatal=true;
+          err.message=((err.message||"處理失敗")+" 長片唔會自動由頭再下載其他來源，以免浪費流量；可以改揀 M4A 再試。");
         }
-        setProgress(80,"整理緊 M4A 檔案");
-        var regular=got.buf;
-        try{ regular=defragmentM4a(got.buf)||got.buf; }catch(e){ regular=got.buf; }
-        return Promise.resolve({blob:new Blob([regular],{type:"audio/mp4"}),source:got.label,duration:meta.duration});
-      }
-      setProgress(55,"解碼緊音訊（長片會耐啲，唔好關頁）");
-      var decodeBuf=got.buf;
-      if(got.kind==="m4a"){
-        /* fMP4 先轉返普通 M4A 再解碼，兼容多啲瀏覽器 */
-        try{ decodeBuf=defragmentM4a(got.buf)||got.buf; }catch(e){ decodeBuf=got.buf; }
-      }
-      return decodeAudio(decodeBuf,meta.duration).then(function(buffer){
-        if(buffer.duration>7200+5){
-          var e=new Error("影片長 "+fmtDur(buffer.duration)+"，超過 2 小時上限，唔支援轉換。");
-          e.fatal=true; throw e;
-        }
-        addLog("解碼完成，音訊長 "+fmtDur(buffer.duration)+"，開始編碼 MP3…");
-        return encodeMp3(buffer,function(p){
-          setProgress(60+p*38,"編碼 MP3 中，請保持頁面開啟");
-        }).then(function(blob){
-          return {blob:blob,source:got.label,duration:buffer.duration};
-        });
+        throw err;
       });
     }
     function tryNext(){
@@ -1439,10 +1790,11 @@ convertBtn.addEventListener("click",function(){
       setProgress(5,"連接來源："+attempt.label);
       return attempt.run(function(p){
         setProgress(5+p*45,"下載音訊："+attempt.label);
-      }).then(function(buf){
-        checkMagic(buf,attempt.kind);
-        addLog(attempt.label+" 下載完成（"+fmtSize(buf.byteLength)+"）。");
-        return processAttempt({buf:buf,kind:attempt.kind,label:attempt.label});
+      }).then(function(blob){
+        return checkMagicBlob(blob,attempt.kind).then(function(){
+          addLog(attempt.label+" 下載完成（"+fmtSize(blob.size)+"）。");
+          return processAttempt({blob:blob,kind:attempt.kind,label:attempt.label});
+        });
       }).catch(function(err){
         if(cancelFlag||(err&&err.fatal)) throw err;
         if(i<attempts.length) addLog(attempt.label+" 唔得，自動改試下一個來源…",true);
@@ -1458,7 +1810,9 @@ convertBtn.addEventListener("click",function(){
     if(resultUrl) URL.revokeObjectURL(resultUrl);
     resultUrl=URL.createObjectURL(out.blob);
     resultFile=null;
-    try{ resultFile=new File([out.blob],filename,{type:out.blob.type}); }catch(e){}
+    if(out.blob.size<=250*1024*1024){
+      try{ resultFile=new File([out.blob],filename,{type:out.blob.type}); }catch(e){}
+    }
     $("resultTitle").textContent=title;
     $("resultSub").textContent=[format.toUpperCase(),fmtDur(out.duration),fmtSize(out.blob.size),
       "來源："+out.source,"用時 "+Math.max(1,Math.round((Date.now()-startedAt)/1000))+" 秒"].filter(Boolean).join(" · ");
@@ -1473,11 +1827,18 @@ convertBtn.addEventListener("click",function(){
       shareBtn.hidden=false;
     }else shareBtn.hidden=true;
     $("result").className="card show";
-    showNotice("ok","轉換完成，可以即場播放或下載。紀錄已存喺下面。");
     var rec={id:Date.now()+"-"+Math.random().toString(36).slice(2,8),
       videoId:id,title:title,format:format,duration:out.duration||meta.duration||0,
       createdAt:Date.now(),source:out.source,blob:out.blob};
-    return saveRecord(rec).then(renderHistory);
+    var storeBlob=out.blob.size<=HISTORY_BLOB_MAX;
+    return saveRecord(rec,storeBlob).then(function(saved){
+      if(saved.storedBlob){
+        showNotice("ok","轉換完成，可以即場播放或下載。紀錄已存喺下面。");
+      }else{
+        showNotice("warn","轉換完成，請即時下載。檔案太大，紀錄只存咗資料，唔會存完整檔案。");
+      }
+      renderHistory();
+    });
   }).catch(function(err){
     if(cancelFlag||(err&&err.message==="已取消")){
       setProgress(0,"已取消");
