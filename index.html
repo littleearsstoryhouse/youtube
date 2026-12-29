@@ -8,17 +8,17 @@
 <title>YouTube 音訊轉換器 HTML 版</title>
 <style>
 :root{
-  --bg:#f4f4f6; --card:#ffffff; --ink:#17171c; --muted:#5c5c66; --line:#e2e2e8;
-  --accent:#d92323; --accent-ink:#ffffff; --accent-soft:#fdecec;
+  --bg:#eef5f0; --card:#ffffff; --ink:#17302e; --muted:#5a6b63; --line:#d7e5da;
+  --accent:#123332; --accent-ink:#ffd166; --accent-soft:#fff3d6;
   --ok:#137a3f; --warn-bg:#fff6e0; --warn-ink:#7a5a00; --err-bg:#fdecec; --err-ink:#9c1414;
-  --chip:#eeeef2; --radius:16px;
+  --chip:#e4eee6; --radius:16px;
 }
 @media (prefers-color-scheme: dark){
   :root{
-    --bg:#101014; --card:#1b1b21; --ink:#f2f2f5; --muted:#a7a7b3; --line:#2e2e38;
-    --accent:#ff4d4d; --accent-ink:#1a0505; --accent-soft:#3a1a1a;
+    --bg:#0e2b2a; --card:#17302e; --ink:#eef5f0; --muted:#b9d2c0; --line:#1d4a46;
+    --accent:#ffd166; --accent-ink:#231a00; --accent-soft:#3a2f10;
     --ok:#4cc38a; --warn-bg:#3a2f10; --warn-ink:#ffd97a; --err-bg:#3a1a1a; --err-ink:#ff9d9d;
-    --chip:#26262f;
+    --chip:#1d4a46;
   }
 }
 *{box-sizing:border-box}
@@ -32,15 +32,27 @@ body{
 }
 main{max-width:780px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:1.55rem;margin:6px 0 4px;letter-spacing:.01em}
+.topbar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.backlink{color:var(--accent);font-weight:700;text-decoration:none;background:var(--accent-soft);
+  border-radius:99px;padding:6px 12px;font-size:.92rem}
+.brand{color:var(--muted);font-size:.9rem;font-weight:600}
 h2{font-size:1.12rem;margin:0 0 10px}
 .lede{color:var(--muted);margin:0 0 18px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px;margin:0 0 16px}
 label.field{display:block;font-weight:600;margin:0 0 8px}
-.urlrow{display:flex;gap:8px;flex-wrap:wrap}
+.urlrow{display:flex;gap:8px;flex-wrap:nowrap;align-items:stretch}
+.urlwrap{position:relative;flex:1 1 auto;min-width:0}
 .urlrow input{
-  flex:1 1 260px;min-height:48px;font-size:1rem;padding:10px 12px;
+  width:100%;min-height:48px;font-size:1rem;padding:10px 44px 10px 12px;
   border:1.5px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);
 }
+#pasteBtn{flex:0 0 auto;padding:10px 16px}
+#clearUrlBtn{
+  position:absolute;right:4px;top:50%;transform:translateY(-50%);
+  width:40px;min-height:40px;padding:0;border:none;background:transparent;
+  color:var(--muted);font-size:1.25rem;line-height:1;border-radius:99px;
+}
+#clearUrlBtn:active{transform:translateY(-50%)}
 .urlrow input:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent}
 button{
   min-height:48px;padding:10px 18px;font-size:1rem;font-family:inherit;font-weight:600;
@@ -52,9 +64,11 @@ button.primary{background:var(--accent);border-color:var(--accent);color:var(--a
 button.ghost{background:var(--chip);border-color:transparent}
 .fmtrow{display:flex;gap:8px;margin:14px 0;flex-wrap:wrap;align-items:center}
 .fmtrow .fmtlabel{font-weight:600;margin-right:2px}
-.seg{display:flex;background:var(--chip);border-radius:12px;padding:4px;gap:4px}
-.seg button{min-height:44px;border:none;background:transparent;padding:8px 26px;border-radius:9px}
-.seg button[aria-pressed="true"]{background:var(--card);box-shadow:0 1px 4px rgba(0,0,0,.18);color:var(--accent)}
+.seg{display:flex;background:var(--chip);border-radius:12px;padding:4px;gap:4px;flex:1 1 260px}
+.seg button{min-height:48px;border:none;background:transparent;padding:7px 10px;border-radius:9px;flex:1 1 0;line-height:1.3}
+.seg button small{display:block;font-size:.78rem;font-weight:500;color:var(--muted)}
+.seg button[aria-pressed="true"]{background:var(--accent);box-shadow:0 1px 4px rgba(0,0,0,.18);color:var(--accent-ink)}
+.seg button[aria-pressed="true"] small{color:inherit;opacity:.85}
 .actionrow{display:flex;gap:8px;flex-wrap:wrap}
 .hint{color:var(--muted);font-size:.9rem;margin:10px 0 0}
 .notice{border-radius:12px;padding:12px 14px;margin:14px 0 0;font-size:.95rem;display:none}
@@ -88,26 +102,36 @@ audio{width:100%;margin:14px 0 6px;min-height:44px}
 .histitem .title{font-weight:700;overflow-wrap:anywhere}
 .histitem .sub{color:var(--muted);font-size:.9rem}
 .histitem audio{margin:8px 0 2px}
-.badge{display:inline-block;background:var(--accent-soft);color:var(--accent);font-weight:700;
+.badge{display:inline-block;background:var(--accent-soft);color:var(--warn-ink);font-weight:700;
   border-radius:8px;padding:1px 8px;font-size:.82rem;margin-right:6px}
 .smallbtn{min-height:44px;padding:8px 14px;font-size:.95rem}
 .empty{color:var(--muted)}
 ul.notes{margin:6px 0 0;padding-left:1.25em}
 ul.notes li{margin:5px 0}
+details.more{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+details.more summary{cursor:pointer;font-weight:700;color:var(--accent);padding:4px 0}
+details.more ul.notes{margin-top:8px}
 footer{color:var(--muted);font-size:.88rem;text-align:center;margin-top:8px}
 @media (prefers-reduced-motion: reduce){.bar>i{transition:none}button:active{transform:none}}
 </style>
 </head>
 <body>
 <main>
+  <div class="topbar">
+    <a class="backlink" href="https://littleearsstoryhouse.github.io/yoto-card-library/">← 返回卡庫</a>
+    <span class="brand">little ears story house · 小耳朵故事屋</span>
+  </div>
   <h1>YouTube 音訊轉換器</h1>
-  <p class="lede">貼上連結，轉換喺你部裝置嘅瀏覽器入面做，唔經本工具嘅伺服器；取得音訊時會連去公開嘅 Invidious／Piped 來源。</p>
+  <p class="lede">貼上連結，喺你部裝置嘅瀏覽器入面轉換，唔經本工具嘅伺服器。</p>
 
   <section class="card" aria-label="轉換">
     <label class="field" for="urlInput">YouTube 連結</label>
     <div class="urlrow">
-      <input id="urlInput" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
-             placeholder="例如 https://www.youtube.com/watch?v=…">
+      <div class="urlwrap">
+        <input id="urlInput" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+               placeholder="例如 https://www.youtube.com/watch?v=…">
+        <button type="button" id="clearUrlBtn" aria-label="清除連結" title="清除" hidden>×</button>
+      </div>
       <button type="button" id="pasteBtn" class="ghost">貼上</button>
     </div>
     <p class="hint">支援 watch、youtu.be、Shorts、Live 同 YouTube Music 連結；影片上限 5 小時。超過 2 小時嘅長片檔案會好大，建議揀 M4A。</p>
@@ -115,14 +139,14 @@ footer{color:var(--muted);font-size:.88rem;text-align:center;margin-top:8px}
     <div class="fmtrow">
       <span class="fmtlabel" id="fmtLabel">格式</span>
       <div class="seg" role="group" aria-labelledby="fmtLabel">
-        <button type="button" id="fmtMp3" aria-pressed="true">MP3</button>
-        <button type="button" id="fmtM4a" aria-pressed="false">M4A</button>
+        <button type="button" id="fmtMp3" aria-pressed="true">MP3<small>相容性最高 · Yoto MYO 適用</small></button>
+        <button type="button" id="fmtM4a" aria-pressed="false">M4A<small>檔案較細 · 轉換較快</small></button>
       </div>
     </div>
 
     <div class="actionrow">
       <button type="button" id="convertBtn" class="primary">開始轉換</button>
-      <button type="button" id="cancelBtn" class="ghost" hidden>取消</button>
+      <button type="button" id="cancelBtn" class="ghost" hidden>取消轉換</button>
     </div>
 
     <div id="notice" class="notice" role="status" aria-live="polite"></div>
@@ -148,8 +172,10 @@ footer{color:var(--muted);font-size:.88rem;text-align:center;margin-top:8px}
     <audio id="resultAudio" controls preload="metadata"></audio>
     <div class="btnrow">
       <a class="dl" id="resultDownload" href="#" download>下載音訊檔</a>
+      <button type="button" id="resultRename" class="ghost">改檔名</button>
       <button type="button" id="resultShare" class="ghost" hidden>分享／儲存到檔案</button>
     </div>
+    <p class="hint">下載後可直接上載至 Yoto App，整 MYO 自製卡。</p>
   </section>
 
   <section class="card" aria-label="轉換紀錄">
@@ -163,12 +189,19 @@ footer{color:var(--muted);font-size:.88rem;text-align:center;margin-top:8px}
   <section class="card" aria-label="使用須知">
     <h2>使用須知</h2>
     <ul class="notes">
-      <li>呢個係單一 HTML 檔版本，冇自己嘅伺服器：轉換喺你嘅瀏覽器入面做，音訊經公開來源取得（該來源會收到影片 ID 同你嘅網絡請求），<strong>轉換期間請保持頁面開啟</strong>，唔好熄屏或切去其他 app 太耐。</li>
-      <li>影片上限 5 小時。超過 2 小時嘅長片音訊檔可能有幾百 MB，下載同轉換需時較耐，請保持頁面開啟同接駁電源；建議揀 M4A（唔使重新編碼）。MP3 會逐段解碼同編碼，唔會一次過食晒記憶體，但仍然會用多好多時間同電量。</li>
-      <li>音訊經公開嘅 Invidious／Piped 來源取得。如果某個來源暫時被擋住或連唔到，頁面會自動改試其他來源。</li>
-      <li>紀錄存喺呢部裝置嘅瀏覽器（IndexedDB），唔會上載去任何地方；清除瀏覽器網站資料會同時刪走紀錄。超過約 64MB 嘅長檔案只會存紀錄資料、唔存完整檔案，避免塞爆瀏覽器空間，所以長片轉完要即時下載。</li>
-      <li>請只轉換你有權下載同使用嘅內容。</li>
+      <li><strong>轉換期間唔好熄屏</strong>，保持頁面開啟，唔好切去其他 app 太耐。</li>
+      <li>超過 2 小時嘅長片建議揀 <strong>M4A</strong>，快好多；影片上限 5 小時。</li>
+      <li>長片轉完記得即時下載，太長嘅檔案唔會完整存入紀錄。</li>
     </ul>
+    <details class="more">
+      <summary>▶ 進階說明／版權須知</summary>
+      <ul class="notes">
+        <li>呢個係單一 HTML 檔版本，冇自己嘅伺服器：轉換喺你嘅瀏覽器入面做，音訊經公開嘅 Invidious／Piped 來源取得（該來源會收到影片 ID 同你嘅網絡請求）。如果某個來源暫時被擋住或連唔到，頁面會自動改試其他來源。</li>
+        <li>超過 2 小時嘅長片音訊檔可能有幾百 MB，下載同轉換需時較耐，請接駁電源；M4A 唔使重新編碼。MP3 會逐段解碼同編碼，唔會一次過食晒記憶體，但仍然會用多好多時間同電量。</li>
+        <li>紀錄存喺呢部裝置嘅瀏覽器（IndexedDB），唔會上載去任何地方；清除瀏覽器網站資料會同時刪走紀錄。超過約 64MB 嘅長檔案只會存紀錄資料、唔存完整檔案，避免塞爆瀏覽器空間。</li>
+        <li>請只轉換你有權下載同使用嘅內容。</li>
+      </ul>
+    </details>
   </section>
 
   <footer>MP3 編碼器 lamejs（LGPL）已內置喺呢個檔案入面，唔使另外載入任何程式。</footer>
@@ -492,6 +525,7 @@ var urlInput=$("urlInput"), pasteBtn=$("pasteBtn"), convertBtn=$("convertBtn"), 
 var notice=$("notice"), progressWrap=$("progressWrap"), barFill=$("barFill"), barBox=$("barBox");
 var stageText=$("stageText"), logEl=$("log");
 var format="mp3", busy=false, cancelFlag=false, currentAbort=null, resultUrl=null, resultFile=null;
+var resultBlob=null, resultFilename="", resultFormat="mp3";
 var MAX_DURATION=5*3600; /* 影片上限 5 小時 */
 var LONG_WARN_DURATION=2*3600; /* 超過 2 小時要特別提示 */
 var HISTORY_BLOB_MAX=64*1024*1024; /* 超過呢個大小嘅檔案唔存入紀錄，只存資料 */
@@ -567,6 +601,14 @@ function parseVideoId(raw){
   return null;
 }
 
+/* ---------- 清除連結 ---------- */
+function paintClearBtn(){ $("clearUrlBtn").hidden=!urlInput.value; }
+urlInput.addEventListener("input",paintClearBtn);
+$("clearUrlBtn").addEventListener("click",function(){
+  urlInput.value=""; paintClearBtn(); hideNotice(); urlInput.focus();
+});
+paintClearBtn();
+
 /* ---------- 貼上（連後備做法） ---------- */
 pasteBtn.addEventListener("click",function(){
   function fallback(){
@@ -576,7 +618,7 @@ pasteBtn.addEventListener("click",function(){
   }
   if(navigator.clipboard&&navigator.clipboard.readText){
     navigator.clipboard.readText().then(function(t){
-      if(t&&t.trim()){ urlInput.value=t.trim(); hideNotice(); urlInput.focus(); }
+      if(t&&t.trim()){ urlInput.value=t.trim(); paintClearBtn(); hideNotice(); urlInput.focus(); }
       else fallback();
     }).catch(fallback);
   }else fallback();
@@ -1638,6 +1680,19 @@ function clearRecords(){
   }).catch(function(){});
 }
 
+function renameRecord(rec,newTitle){
+  rec.title=newTitle;
+  memoryRecords.forEach(function(r){ if(r.id===rec.id) r.title=newTitle; });
+  return idbTx(["records"],"readwrite",function(tx){
+    var store=tx.objectStore("records");
+    var getReq=store.get(rec.id);
+    getReq.onsuccess=function(){
+      if(getReq.result){ getReq.result.title=newTitle; store.put(getReq.result); }
+    };
+    return getReq;
+  }).catch(function(){});
+}
+
 var historyUrls=[];
 function renderHistory(){
   loadRecords().then(function(records){
@@ -1664,6 +1719,15 @@ function renderHistory(){
         date.toLocaleString("zh-Hant")].filter(Boolean).join(" · ");
       item.appendChild(title); item.appendChild(sub);
       var row=document.createElement("div"); row.className="btnrow";
+      var renameBtn=document.createElement("button"); renameBtn.type="button";
+      renameBtn.className="ghost smallbtn"; renameBtn.textContent="改檔名";
+      renameBtn.addEventListener("click",function(){
+        var name=window.prompt("新檔名（唔使打副檔名）",rec.title||rec.videoId);
+        if(name==null) return;
+        name=name.trim().replace(/\.(mp3|m4a)$/i,"");
+        if(!name) return;
+        renameRecord(rec,name).then(renderHistory);
+      });
       var del=document.createElement("button"); del.type="button";
       del.className="ghost smallbtn"; del.textContent="刪除";
       del.addEventListener("click",function(){
@@ -1703,11 +1767,13 @@ function renderHistory(){
         again.className="ghost smallbtn"; again.textContent="重新轉換";
         again.addEventListener("click",function(){
           urlInput.value="https://www.youtube.com/watch?v="+rec.videoId;
+          paintClearBtn();
           urlInput.focus();
           window.scrollTo({top:0,behavior:"smooth"});
         });
         row.appendChild(again);
       }
+      row.appendChild(renameBtn);
       row.appendChild(del);
       item.appendChild(row);
       box.appendChild(item);
@@ -1715,6 +1781,7 @@ function renderHistory(){
   });
 }
 $("clearHistory").addEventListener("click",function(){
+  if(!window.confirm("確定清除全部轉換紀錄？呢個動作冇得復原。")) return;
   clearRecords().then(renderHistory);
 });
 
@@ -1759,6 +1826,17 @@ convertBtn.addEventListener("click",function(){
       addLog("長片提示：檔案好大，請保持頁面開啟；建議 M4A，MP3 會耐好多。");
     }else if(meta.duration>600&&format==="mp3"){
       addLog("長片轉 MP3 需時較耐，會用較多裝置資源，請保持頁面開啟。");
+    }
+    if(format==="mp3"&&meta.duration>LONG_WARN_DURATION){
+      var switchToM4a=window.confirm("呢條片超過 2 小時（"+fmtDur(meta.duration)+"）。\n\n轉 MP3 會耐好多、檔案亦較大；改用 M4A 會快好多。\n\n撳「確定」改用 M4A，撳「取消」繼續用 MP3。");
+      if(switchToM4a){
+        format="m4a"; paintFormat();
+        try{localStorage.setItem("yt-audio-format",format);}catch(e){}
+        addLog("已改用 M4A（長片較快）。");
+        hideNotice();
+      }else{
+        addLog("繼續用 MP3 轉長片，需時較耐，請保持頁面開啟同接駁電源。");
+      }
     }
     var attempts=buildAttempts(id,meta), i=0;
     function processAttempt(got){
@@ -1807,6 +1885,7 @@ convertBtn.addEventListener("click",function(){
     setProgress(100,"完成");
     var title=meta.title||id;
     var filename=safeName(title,format);
+    resultBlob=out.blob; resultFilename=filename; resultFormat=format;
     if(resultUrl) URL.revokeObjectURL(resultUrl);
     resultUrl=URL.createObjectURL(out.blob);
     resultFile=null;
@@ -1851,6 +1930,23 @@ convertBtn.addEventListener("click",function(){
     busy=false;
     convertBtn.disabled=false; cancelBtn.hidden=true;
   });
+});
+
+$("resultRename").addEventListener("click",function(){
+  if(!resultFilename) return;
+  var current=resultFilename.replace(/\.(mp3|m4a)$/i,"");
+  var name=window.prompt("新檔名（唔使打副檔名）",current);
+  if(name==null) return;
+  name=name.trim().replace(/\.(mp3|m4a)$/i,"");
+  if(!name) return;
+  resultFilename=safeName(name,resultFormat);
+  var dl=$("resultDownload"); dl.download=resultFilename;
+  if(resultBlob&&resultBlob.size<=250*1024*1024){
+    try{ resultFile=new File([resultBlob],resultFilename,{type:resultBlob.type}); }catch(e){}
+    var shareBtn=$("resultShare");
+    if(resultFile&&navigator.canShare&&navigator.canShare({files:[resultFile]})) shareBtn.hidden=false;
+  }
+  showNotice("ok","檔名已改做「"+resultFilename+"」，下載時會用新名。");
 });
 
 $("resultShare").addEventListener("click",function(){
