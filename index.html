@@ -130,6 +130,10 @@ footer{color:var(--muted);font-size:.88rem;text-align:center;margin-top:8px}
 .sptrack .tbtns{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 0 32px}
 .sptrack .tbtns a.dl{display:inline-flex;align-items:center;min-height:44px;padding:8px 14px;font-weight:700;
   background:var(--accent);color:var(--accent-ink);border-radius:12px;text-decoration:none}
+#spPasteText{width:100%;min-height:120px;font-size:1rem;font-family:inherit;line-height:1.5;
+  padding:10px 12px;border:1.5px solid var(--line);border-radius:12px;background:var(--bg);
+  color:var(--ink);resize:vertical;margin-top:8px}
+#spPasteText:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent}
 #spProgressWrap{display:none;margin-top:14px}
 #spProgressWrap.show{display:block}
 #spStageText{margin:8px 0 0;font-weight:600}
@@ -215,6 +219,15 @@ footer{color:var(--muted);font-size:.88rem;text-align:center;margin-top:8px}
       <button type="button" id="spLoadBtn" class="primary">讀取歌單</button>
       <button type="button" id="spCancelBtn" class="ghost" hidden>取消</button>
     </div>
+    <details class="more" id="spPasteDetails">
+      <summary>連結讀唔到？貼上歌單清單</summary>
+      <p class="hint">每行一首，格式「歌手 - 歌名」；亦支援由 Exportify 等匯出嘅 CSV 直接貼上（要有 Track Name / Artist Name 欄）。最多 200 首。</p>
+      <textarea id="spPasteText" aria-label="貼上歌單清單" autocomplete="off" autocapitalize="off" spellcheck="false"
+        placeholder="例如：&#10;Beyond - 海闊天空&#10;周杰倫 - 青花瓷"></textarea>
+      <div class="actionrow" style="margin-top:10px">
+        <button type="button" id="spUsePasteBtn" class="primary">用呢個清單</button>
+      </div>
+    </details>
     <div id="spNotice" class="notice" role="status" aria-live="polite"></div>
     <div id="spProgressWrap" aria-live="polite">
       <div class="bar" role="progressbar" aria-label="Spotify 配對進度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="spBarBox">
@@ -2150,14 +2163,22 @@ function parseSpotifyEmbed(html){
   return null;
 }
 
+var SP_OWN_PROXY="https://zsztyzmbdjwldkidlnkj.supabase.co/functions/v1/rapid-worker?url=";
 function spRouteUrls(target){
-  return [target,
+  return [SP_OWN_PROXY+encodeURIComponent(target),
+    target,
     "https://api.allorigins.win/raw?url="+encodeURIComponent(target),
     "https://api.codetabs.com/v1/proxy?quest="+encodeURIComponent(target),
     "https://api.cors.lol/?url="+encodeURIComponent(target),
-    "https://corsproxy.io/?url="+encodeURIComponent(target)];
+    "https://corsproxy.io/?url="+encodeURIComponent(target),
+    "https://proxy.corsfix.com/?"+target,
+    "https://whateverorigin.org/get?url="+encodeURIComponent(target),
+    "https://cors.eu.org/"+target,
+    "https://proxy.cors.sh/"+target];
 }
-function spFetchTextViaRoutes(target){
+function spFetchTextViaRoutes(target,validate){
+  /* 每條路線都要驗證內容真係解析到先算成功；
+     proxy 回傳錯誤頁（HTTP 200）唔可以當成功，要試埋下一條 */
   var urls=spRouteUrls(target), i=0;
   function next(){
     if(i>=urls.length) throw new Error("讀唔到資料");
@@ -2165,12 +2186,27 @@ function spFetchTextViaRoutes(target){
     return fetchWithTimeout(url,{},20000).then(function(r){
       if(!r.ok) throw new Error("HTTP "+r.status);
       return r.text();
+    }).then(function(text){
+      /* whateverorigin／allorigins get 會用 JSON 包住內容 */
+      var t=String(text||"").trim();
+      if(t.charAt(0)==="{"){
+        try{
+          var wrapped=JSON.parse(t);
+          if(wrapped&&typeof wrapped.contents==="string") text=wrapped.contents;
+        }catch(e){}
+      }
+      if(validate&&!validate(text)) throw new Error("內容解析唔到");
+      return text;
     }).catch(function(err){
       if(cancelFlag) throw new Error("已取消");
       return next();
     });
   }
   return next();
+}
+function spEmbedValidator(html){
+  var parsed=parseSpotifyEmbed(html);
+  return !!(parsed&&parsed.tracks.length);
 }
 function spParseSpclientIds(data){
   var items=[];
@@ -2186,7 +2222,8 @@ function spParseSpclientIds(data){
 }
 function spFetchSpclientIds(link,token){
   var target="https://spclient.wg.spotify.com/playlist/v2/playlist/"+link.id;
-  var urls=[target,
+  var urls=[SP_OWN_PROXY+encodeURIComponent(target),
+    target,
     "https://corsproxy.io/?url="+encodeURIComponent(target),
     "https://api.allorigins.win/raw?url="+encodeURIComponent(target),
     "https://api.codetabs.com/v1/proxy?quest="+encodeURIComponent(target),
@@ -2220,7 +2257,7 @@ function spMergeSpclientTracks(embedTracks,fullIds,extraById){
   return out.length?out:embedTracks;
 }
 function spFetchExtraTrackMeta(id){
-  return spFetchTextViaRoutes("https://open.spotify.com/embed/track/"+id).then(function(html){
+  return spFetchTextViaRoutes("https://open.spotify.com/embed/track/"+id,spEmbedValidator).then(function(html){
     var parsed=parseSpotifyEmbed(html);
     if(!parsed||!parsed.tracks.length) throw new Error("冇單曲資料");
     var t=parsed.tracks[0];
@@ -2230,7 +2267,7 @@ function spFetchExtraTrackMeta(id){
 }
 function fetchSpotifyTracks(link,onProgress){
   var target="https://open.spotify.com/embed/"+link.type+"/"+link.id;
-  return spFetchTextViaRoutes(target).then(function(html){
+  return spFetchTextViaRoutes(target,spEmbedValidator).then(function(html){
     var parsed=parseSpotifyEmbed(html);
     if(!parsed||!parsed.tracks.length){
       throw new Error("讀唔到呢個 Spotify 連結。公開歌單／專輯／單曲先讀到；私人歌單請先喺 Spotify 轉做公開，或者稍後再試。");
@@ -2475,9 +2512,115 @@ function spZipBlob(files){
   });
 }
 
+
+/* ----- 貼上歌單清單（連結讀唔到時嘅後備，永遠用到） ----- */
+function spStripQuotes(text){
+  var t=String(text||"").trim();
+  if(t.length>=2){
+    var pairs={'"':'"',"'":"'",'“':'”','‘':'’','「':'」','《':'》'};
+    if(pairs[t[0]]&&t[t.length-1]===pairs[t[0]]) t=t.slice(1,-1).trim();
+  }
+  return t;
+}
+function spParseCsvRows(text,delim){
+  var rows=[],row=[],field="",inQuotes=false,i,c;
+  for(i=0;i<text.length;i++){
+    c=text[i];
+    if(inQuotes){
+      if(c==='"'){
+        if(text[i+1]==='"'){ field+='"'; i++; }
+        else inQuotes=false;
+      }else field+=c;
+    }else if(c==='"'&&field===""){
+      inQuotes=true;
+    }else if(c===delim){
+      row.push(field); field="";
+    }else if(c==="\n"||c==="\r"){
+      if(c==="\r"&&text[i+1]==="\n") i++;
+      row.push(field); field="";
+      rows.push(row); row=[];
+    }else field+=c;
+  }
+  if(field!==""||row.length){ row.push(field); rows.push(row); }
+  return rows;
+}
+function spCsvHeaderInfo(cells){
+  var titleIdx=-1,artistIdx=-1,durationIdx=-1,durationIsMs=false;
+  cells.forEach(function(cell,idx){
+    var h=spStripQuotes(cell).toLowerCase().replace(/^\ufeff/,"").trim();
+    if(titleIdx<0&&(h==="track name"||h==="title"||h==="song"||h==="song name"||h==="歌名"||h==="曲名")) titleIdx=idx;
+    else if(artistIdx<0&&(h.indexOf("artist")>=0||h==="歌手"||h==="藝人")) artistIdx=idx;
+    else if(durationIdx<0&&(h.indexOf("duration")>=0||h==="length"||h==="時長")){
+      durationIdx=idx;
+      durationIsMs=(h.indexOf("ms")>=0||h.indexOf("millisecond")>=0);
+    }
+  });
+  if(titleIdx<0||artistIdx<0) return null;
+  return {titleIdx:titleIdx,artistIdx:artistIdx,durationIdx:durationIdx,durationIsMs:durationIsMs};
+}
+function parsePastedTracklist(text){
+  var raw=String(text||"").replace(/^\ufeff/,"");
+  var tracks=[],total=0;
+  function addTrack(title,artist,duration){
+    title=spStripQuotes(title); artist=spStripQuotes(artist);
+    if(!title) return;
+    total++;
+    if(tracks.length<SP_MAX_TRACKS){
+      tracks.push({title:title,artist:artist||"",duration:duration||0});
+    }
+  }
+  if(!raw.trim()) return {tracks:tracks,total:0};
+  var lines=raw.split(/\r\n|\r|\n/);
+  /* CSV 模式：頭幾行入面搵到有 Track Name / Artist Name 欄嘅標題行 */
+  var delims=[",",";","\t"],headerLine=-1,headerDelim=",",headerInfo=null;
+  for(var li=0;li<Math.min(lines.length,5)&&headerLine<0;li++){
+    if(!lines[li].trim()) continue;
+    for(var di=0;di<delims.length;di++){
+      var info=spCsvHeaderInfo(spParseCsvRows(lines[li],delims[di])[0]||[]);
+      if(info){ headerLine=li; headerDelim=delims[di]; headerInfo=info; break; }
+    }
+  }
+  if(headerInfo){
+    var rows=spParseCsvRows(lines.slice(headerLine).join("\n"),headerDelim);
+    rows.slice(1).forEach(function(cells){
+      var dur=0;
+      if(headerInfo.durationIdx>=0){
+        var dv=Number(String(cells[headerInfo.durationIdx]||"").replace(/[^0-9.]/g,""))||0;
+        dur=headerInfo.durationIsMs?Math.round(dv/1000):spDurationSec(dv);
+      }
+      addTrack(cells[headerInfo.titleIdx]||"",cells[headerInfo.artistIdx]||"",dur);
+    });
+    return {tracks:tracks,total:total};
+  }
+  /* 純文字模式：每行「歌手 - 歌名」，冇分隔就成行當歌名 */
+  lines.forEach(function(line){
+    var t=spStripQuotes(line);
+    if(!t) return;
+    if(/^(track name|title|song|artist name|artist|歌手|歌名|曲名)(\s*[-–—:,;|\t]\s*(track name|title|song|artist name|artist|歌手|歌名|曲名))?$/i.test(t)) return;
+    t=t.replace(/^\[\d{1,3}\]\s*/,"").replace(/^#\d{1,3}\s+/,"")
+       .replace(/^\d{1,3}[.)、]\s+/,"");
+    var numDash=t.match(/^\d{1,3}\s*[-–—]\s+(.+)$/);
+    if(numDash&&/\s[-–—]\s/.test(numDash[1])) t=numDash[1];
+    var duration=0;
+    var durMatch=t.match(/[\[(](\d{1,2}):([0-5]\d)[\])]\s*$/);
+    if(durMatch){
+      duration=Number(durMatch[1])*60+Number(durMatch[2]);
+      t=t.slice(0,durMatch.index).trim();
+    }
+    var parts=t.split(/\s+[-–—]\s+/);
+    if(parts.length>=2&&parts[0].trim()&&parts.slice(1).join(" - ").trim()){
+      addTrack(parts.slice(1).join(" - "),parts[0],duration);
+    }else{
+      addTrack(t,"",duration);
+    }
+  });
+  return {tracks:tracks,total:total};
+}
+
 /* ----- 歌單 UI ----- */
 function spSetBusy(on){
   $("spLoadBtn").disabled=on;
+  $("spUsePasteBtn").disabled=on;
   $("spZipBtn").disabled=on;
   $("spCancelBtn").hidden=!on;
   convertBtn.disabled=on;
@@ -2575,6 +2718,31 @@ $("spLoadBtn").addEventListener("click",function(){
   }).then(function(){
     busy=false; spSetBusy(false);
   });
+});
+
+$("spUsePasteBtn").addEventListener("click",function(){
+  if(busy) return;
+  var parsed=parsePastedTracklist($("spPasteText").value);
+  if(!parsed.tracks.length){
+    spShowNotice("err","貼上嘅清單認唔到歌。請每行一首「歌手 - 歌名」，或者貼上 Exportify 匯出嘅 CSV（要有 Track Name / Artist Name 欄）。");
+    $("spPasteText").focus();
+    return;
+  }
+  spListName="貼上嘅歌單";
+  spTracks.forEach(function(t){ if(t.url) URL.revokeObjectURL(t.url); });
+  spZipUrls.forEach(function(u){ URL.revokeObjectURL(u); }); spZipUrls=[];
+  $("spZipDownloads").innerHTML="";
+  spTracks=parsed.tracks.map(function(t){
+    return {title:t.title,artist:t.artist,duration:t.duration,id:"",checked:true,status:"未配對"};
+  });
+  $("spListTitle").textContent="「"+spListName+"」共 "+parsed.total+" 首，用 "+spTracks.length+" 首"+
+    (parsed.total>SP_MAX_TRACKS?"（最多處理頭 "+SP_MAX_TRACKS+" 首）":"")+
+    "。剔選要下載嘅歌，再逐首下載或者成批 ZIP。";
+  $("spProgressWrap").className="";
+  spRenderTracks();
+  spShowNotice("ok","清單讀到 "+spTracks.length+" 首"+
+    (parsed.total>SP_MAX_TRACKS?"（共 "+parsed.total+" 首，只用頭 "+SP_MAX_TRACKS+" 首）":"")+
+    "。音訊會配對 YouTube 版本，配對標題會顯示喺每首下面。");
 });
 
 function spDownloadOne(track,index,triggerDownload,onProgress){
