@@ -2688,6 +2688,7 @@ $("spLoadBtn").addEventListener("click",function(){
     return;
   }
   busy=true; cancelFlag=false; spSetBusy(true);
+  var autoStart=false;
   $("spProgressWrap").className="show";
   spSetProgress(5,"讀緊 Spotify 歌單資料");
   fetchSpotifyTracks(link,function(done,totalExtra){
@@ -2707,8 +2708,9 @@ $("spLoadBtn").addEventListener("click",function(){
       (playlistTotal>SP_MAX_TRACKS?"，呢版只處理頭 "+SP_MAX_TRACKS+" 首":"")+
       (parsed.truncated?"。Spotify 只俾到頭 100 首，之後嘅讀唔到":"")+
       (parsed.skippedExtra?"。有 "+parsed.skippedExtra+" 首讀唔到資料，已跳過":"")+
-      "。剔選要下載嘅歌，再逐首下載或者成批 ZIP。";
+      "。自動配對下載緊，唔使逐首撳；想停撳取消。";
     spRenderTracks();
+    autoStart=spTracks.length>0;
     spSetProgress(100,"讀取完成");
     spShowNotice("ok","讀到 "+spTracks.length+" 首。音訊會配對 YouTube 版本，唔係 Spotify 音訊，配對標題會顯示喺每首下面。");
   }).catch(function(err){
@@ -2717,6 +2719,7 @@ $("spLoadBtn").addEventListener("click",function(){
     else spShowNotice("err",(err&&err.message)||"讀唔到歌單，稍後再試。");
   }).then(function(){
     busy=false; spSetBusy(false);
+    if(autoStart) spRunBatch();
   });
 });
 
@@ -2737,12 +2740,13 @@ $("spUsePasteBtn").addEventListener("click",function(){
   });
   $("spListTitle").textContent="「"+spListName+"」共 "+parsed.total+" 首，用 "+spTracks.length+" 首"+
     (parsed.total>SP_MAX_TRACKS?"（最多處理頭 "+SP_MAX_TRACKS+" 首）":"")+
-    "。剔選要下載嘅歌，再逐首下載或者成批 ZIP。";
+    "。自動配對下載緊，唔使逐首撳；想停撳取消。";
   $("spProgressWrap").className="";
   spRenderTracks();
   spShowNotice("ok","清單讀到 "+spTracks.length+" 首"+
     (parsed.total>SP_MAX_TRACKS?"（共 "+parsed.total+" 首，只用頭 "+SP_MAX_TRACKS+" 首）":"")+
     "。音訊會配對 YouTube 版本，配對標題會顯示喺每首下面。");
+  spRunBatch();
 });
 
 function spDownloadOne(track,index,triggerDownload,onProgress){
