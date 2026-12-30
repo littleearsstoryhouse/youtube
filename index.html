@@ -2798,21 +2798,26 @@ function spRunBatch(singleTrack,singleIndex){
   $("spProgressWrap").className="show";
   spHideNotice();
   var done=0,files=[];
-  var chain=Promise.resolve();
-  selected.forEach(function(track){
-    var index=spTracks.indexOf(track);
-    chain=chain.then(function(){
-      if(cancelFlag) throw new Error("已取消");
-      spSetProgress(done/selected.length*100,"處理緊第 "+(done+1)+"／"+selected.length+" 首：「"+track.title+"」");
-      return spDownloadOne(track,index,!!singleTrack,function(p){
-        spSetProgress((done+p)/selected.length*100,"處理緊第 "+(done+1)+"／"+selected.length+" 首：「"+track.title+"」");
-      }).then(function(result){
-        done++;
-        if(result&&result.blob) files.push({name:result.filename,blob:result.blob});
-      });
+  var results=new Array(selected.length), nextIdx=0;
+  function spWorker(){
+    if(cancelFlag) return Promise.reject(new Error("已取消"));
+    var myIdx=nextIdx++;
+    if(myIdx>=selected.length) return Promise.resolve();
+    var track=selected[myIdx], index=spTracks.indexOf(track);
+    spSetProgress(done/selected.length*100,"處理緊（同時 3 首）已完成 "+done+"／"+selected.length+" 首");
+    return spDownloadOne(track,index,!!singleTrack,function(p){
+      spSetProgress((done+p)/selected.length*100,"處理緊（同時 3 首）已完成 "+done+"／"+selected.length+" 首");
+    }).then(function(result){
+      done++;
+      if(result&&result.blob) results[myIdx]={name:result.filename,blob:result.blob};
+      spSetProgress(done/selected.length*100,"處理緊（同時 3 首）已完成 "+done+"／"+selected.length+" 首");
+      return spWorker();
     });
-  });
-  return chain.then(function(){
+  }
+  var workers=[];
+  for(var wi=0;wi<Math.min(3,selected.length);wi++) workers.push(spWorker());
+  return Promise.all(workers).then(function(){
+    files=results.filter(Boolean);
     if(singleTrack){
       spSetProgress(100,"完成");
       return null;
